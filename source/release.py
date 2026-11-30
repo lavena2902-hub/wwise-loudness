@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import zipfile
 
-from updater import APP_ID, EXE_NAME, PACKAGE_MANIFEST, file_hash, version_tuple, validate_payload
+from updater import APP_ID, EXE_NAME, LEGACY_EXE_NAME, PACKAGE_MANIFEST, file_hash, version_tuple
 
 
 def create_release(build, output, version, notes='', bootstrap=False):
@@ -19,6 +19,7 @@ def create_release(build, output, version, notes='', bootstrap=False):
         files.append(build / '使用说明.md')
     files = [path for path in files if path.is_file()]
     manifest = {'application': APP_ID, 'schema': 1, 'version': version,
+                'executable': EXE_NAME,
                 'files': {path.relative_to(build).as_posix(): file_hash(path) for path in files}}
     (build / PACKAGE_MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     # Detect accidental user-state contamination before any distributable is written.
@@ -26,12 +27,23 @@ def create_release(build, output, version, notes='', bootstrap=False):
         if path.is_symlink():
             raise ValueError('发布包不能包含符号链接。')
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / f'X3-Wwise-{version}-windows-x64.zip'
+    archive = output / f'Wwise-{version}-windows-x64.zip'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
         for path in files + [build / PACKAGE_MANIFEST]:
             bundle.write(path, path.relative_to(build).as_posix())
+    # 1.0.0-1.0.4 hard-code the old archive and executable names. Keep a
+    # separate verified payload for them; its app migrates before opening UI.
+    legacy_manifest = {**manifest, 'executable': LEGACY_EXE_NAME, 'files': dict(manifest['files'])}
+    legacy_manifest['files'][LEGACY_EXE_NAME] = legacy_manifest['files'].pop(EXE_NAME)
+    legacy_archive = output / f'X3-Wwise-{version}-windows-x64.zip'
+    with zipfile.ZipFile(legacy_archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+        for path in files:
+            name = path.relative_to(build).as_posix()
+            bundle.write(path, LEGACY_EXE_NAME if name == EXE_NAME else name)
+        bundle.writestr(PACKAGE_MANIFEST, json.dumps(legacy_manifest, ensure_ascii=False, indent=2))
     release = {'schema': 1, 'application': APP_ID, 'version': version, 'notes': notes,
-               'windows_x64': {'asset': archive.name, 'sha256': file_hash(archive), 'size': archive.stat().st_size}}
+               'windows_x64': {'asset': legacy_archive.name, 'sha256': file_hash(legacy_archive), 'size': legacy_archive.stat().st_size},
+               'windows_x64_modern': {'asset': archive.name, 'sha256': file_hash(archive), 'size': archive.stat().st_size}}
     manifest_path = output / 'update.json'
     manifest_path.write_text(json.dumps(release, ensure_ascii=False, indent=2), encoding='utf-8')
     return archive, manifest_path

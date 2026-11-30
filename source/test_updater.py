@@ -169,7 +169,7 @@ class UpdaterTests(unittest.TestCase):
             self.assertFalse(any(name.endswith('state.json') or name == 'update_config.json' for name in z.namelist()))
             self.assertNotIn('last_write_report.json', z.namelist())
         data = json.loads(manifest.read_text(encoding='utf-8'))
-        self.assertEqual(data['windows_x64']['sha256'], u.file_hash(package))
+        self.assertEqual(data['windows_x64_modern']['sha256'], u.file_hash(package))
         self.assertEqual(data['notes'], '测试说明')
         u.extract_package(package, self.root / 'unpacked', '1.0.1')
 

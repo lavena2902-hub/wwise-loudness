@@ -209,6 +209,9 @@ class MenuLayoutTests(unittest.TestCase):
                     for width, height in ((1040, 680), (1280, 820), (1600, 940)):
                         root.geometry('%dx%d+20+20' % (width, height))
                         root.update()
+                        self.assertTrue(ui.avatar_label.winfo_ismapped())
+                        self.assertGreaterEqual(ui.avatar_image.width(), 64)
+                        self.assertEqual(ui.avatar_image.width(), ui.avatar_image.height())
                         ui.preview.focus_set()
                         root.update()
                         for index, group in enumerate(ui.aux_menu.groups):

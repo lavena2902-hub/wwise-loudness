@@ -15,7 +15,7 @@ from pathlib import Path
 from updater import DEFAULT_VERSION, normalize_repo, version_tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-NAME = 'X3-Wwise响度与增益管理器'
+NAME = 'Wwise响度与增益管理器'
 
 
 def main():
@@ -25,6 +25,7 @@ def main():
     parser.add_argument('--version', default=DEFAULT_VERSION)
     parser.add_argument('--repo', default='')
     parser.add_argument('--ffmpeg', help='ffmpeg.exe 所在目录')
+    parser.add_argument('--no-gui-preflight', action='store_true', help='仅检查 Tcl，不创建本机窗口；GUI 检查由 CI 完成')
     options = parser.parse_args()
     output = os.path.abspath(options.output)
     version_tuple(options.version)
@@ -53,8 +54,9 @@ def main():
 
     # 自检：确认 tkinter 真的可用
     chk = subprocess.run(
-        [py, '-c', 'import tkinter; r=tkinter.Tk(); r.withdraw(); '
-                   'print(tkinter.TkVersion); r.destroy()'],
+        [py, '-c', ('import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'
+                   if options.no_gui_preflight else
+                   'import tkinter; r=tkinter.Tk(); r.withdraw(); print(tkinter.TkVersion); r.destroy()')],
         capture_output=True, text=True, env=env)
     if chk.returncode != 0:
         print('!! tkinter 自检失败：')
@@ -80,6 +82,8 @@ def main():
         '--onedir',
         '--windowed',
         '--name', NAME,
+        '--icon', os.path.join(HERE, 'assets', 'app.ico'),
+        '--add-data', os.path.join(HERE, 'assets') + os.pathsep + 'assets',
         '--distpath', os.path.join(output, 'dist'),
         '--workpath', os.path.join(output, 'build'),
         '--specpath', output,

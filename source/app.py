@@ -202,8 +202,19 @@ class App:
         self.btn_feedback = self.aux_menu.add_command(self.help_menu, '意见反馈', self.on_feedback)
         title = ttk.Frame(header)
         title.grid(row=1, column=0, sticky='w')
-        ttk.Label(title, text=APP_TITLE, style='Title.TLabel').pack(anchor='w')
-        ttk.Label(title, text='v%s · 批量测量、核对预览，再写入工程' % self.update_info['version'], style='Hint.TLabel').pack(anchor='w', pady=(4, 0))
+        from PIL import Image, ImageTk
+        avatar_path = updater.bundled_path('assets/avatar.png')
+        avatar_image = Image.open(avatar_path).convert('RGB')
+        avatar_size = max(64, round(self.root.winfo_fpixels('1i') * 2 / 3))
+        self.avatar_image = ImageTk.PhotoImage(avatar_image.resize((avatar_size, avatar_size), Image.Resampling.LANCZOS), master=self.root)
+        self.avatar_label = ttk.Label(title, image=self.avatar_image, padding=0)
+        self.avatar_label.pack(side='left')
+        identity_text = ttk.Frame(title)
+        identity_text.pack(side='left', padx=(12, 0))
+        ttk.Label(identity_text, text='v%s' % self.update_info['version'], style='Section.TLabel').pack(anchor='w')
+        ttk.Label(identity_text, text='批量测量、核对预览，再写入工程', style='Hint.TLabel').pack(anchor='w', pady=(4, 0))
+        self.window_icon = ImageTk.PhotoImage(avatar_image.resize((64, 64), Image.Resampling.LANCZOS), master=self.root)
+        self.root.iconphoto(True, self.window_icon)
         connection = ttk.Frame(header)
         connection.grid(row=1, column=1, sticky='e', padx=(16, 0))
         self.lbl_conn = ttk.Label(connection, text='未连接 Wwise', style='Hint.TLabel')
@@ -1801,10 +1812,11 @@ class App:
 
 
 def main():
+    health_path = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == '--update-health-check' else None
+    if not health_path and '--skip-name-migration' not in sys.argv and updater.start_name_migration():
+        return
     root = tk.Tk()
-    health_path = None
-    if len(sys.argv) == 3 and sys.argv[1] == '--update-health-check':
-        health_path = sys.argv[2]
+    if health_path:
         root.withdraw()
     try:
         style = ttk.Style()

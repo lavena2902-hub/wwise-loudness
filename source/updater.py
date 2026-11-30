@@ -17,7 +17,8 @@ import urllib.request
 import zipfile
 
 APP_ID = 'x3-wwise-loudness'
-EXE_NAME = 'X3-Wwise响度与增益管理器.exe'
+EXE_NAME = 'Wwise响度与增益管理器.exe'
+LEGACY_EXE_NAME = 'X3-Wwise响度与增益管理器.exe'
 PACKAGE_MANIFEST = 'release-package.json'
 DEFAULT_VERSION = '1.0.0'
 MAX_ZIP_BYTES = 1024 * 1024 * 1024
@@ -115,7 +116,7 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 
 def open_url(url):
     request = urllib.request.Request(trusted_url(url), headers={
-        'User-Agent': 'X3-Wwise-Updater/1', 'Accept': 'application/vnd.github+json'})
+        'User-Agent': 'Wwise-Updater/2', 'Accept': 'application/vnd.github+json'})
     try:
         return urllib.request.build_opener(SafeRedirect()).open(request, timeout=25)
     except urllib.error.HTTPError as exc:
@@ -152,9 +153,11 @@ def check_release(repository, current_version, fetch=fetch_json):
     if newest <= version_tuple(current_version):
         return None
     version = '.'.join(map(str, newest))
-    package = manifest.get('windows_x64', {})
+    modern = 'windows_x64_modern' in manifest
+    package = manifest.get('windows_x64_modern' if modern else 'windows_x64', {})
+    expected_name = f'Wwise-{version}-windows-x64.zip' if modern else f'X3-Wwise-{version}-windows-x64.zip'
     name, digest, size = package.get('asset'), package.get('sha256', ''), package.get('size')
-    if (name != f'X3-Wwise-{version}-windows-x64.zip' or
+    if (name != expected_name or
             not re.fullmatch(r'[a-fA-F0-9]{64}', str(digest)) or
             not isinstance(size, int) or not 0 < size <= MAX_ZIP_BYTES):
         raise UpdateError('Windows 更新附件或校验信息不完整。')
@@ -175,7 +178,7 @@ def managed_name(name):
             any(part in ('', '.', '..') or ':' in part or part.endswith((' ', '.')) for part in path.parts) or
             any(re.match(r'(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)', part) for part in path.parts)):
         raise UpdateError('更新包包含非法文件路径。')
-    if name not in (EXE_NAME, '使用说明.md', PACKAGE_MANIFEST) and not name.startswith('_internal/'):
+    if name not in (EXE_NAME, LEGACY_EXE_NAME, '使用说明.md', PACKAGE_MANIFEST) and not name.startswith('_internal/'):
         raise UpdateError('更新包包含不允许覆盖的文件：' + name)
     return path
 
@@ -189,7 +192,7 @@ def validate_payload(root, expected_version):
     files = manifest.get('files', {})
     if (manifest.get('application') != APP_ID or manifest.get('schema') != 1 or
             version_tuple(manifest.get('version')) != version_tuple(expected_version) or
-            not isinstance(files, dict) or EXE_NAME not in files or
+            not isinstance(files, dict) or len(set(files) & {EXE_NAME, LEGACY_EXE_NAME}) != 1 or
             not any(name.startswith('_internal/') for name in files)):
         raise UpdateError('更新包的程序、版本或文件清单不匹配。')
     seen = set()
@@ -281,6 +284,31 @@ def stage_release(release, progress=lambda *_: None, cancel=None, opener=open_ur
 def start_installer(stage, target, release):
     if not getattr(sys, 'frozen', False):
         raise UpdateError('请使用打包后的 EXE 执行自动安装。')
+    return launch_helper(stage, target, {'target': str(Path(target).resolve()),
+        'version': release['version'], 'parent_pid': os.getpid(), 'application': APP_ID})
+
+
+def start_name_migration():
+    """Old clients install the legacy package first; migrate before creating UI."""
+    if not getattr(sys, 'frozen', False) or Path(sys.executable).name != LEGACY_EXE_NAME:
+        return False
+    from identity import check_legacy_installation
+    target = Path(sys.executable).resolve().parent
+    version = build_info()['version']
+    check_legacy_installation(target, version)
+    cache = Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'X3-Wwise/updates'
+    cache.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='rename-', dir=cache)).resolve()
+    try:
+        launch_helper(stage, target, {'target': str(target), 'version': version,
+            'parent_pid': os.getpid(), 'application': APP_ID, 'mode': 'rename'})
+    except Exception:
+        (stage / 'cancel').touch()
+        raise
+    return True
+
+
+def launch_helper(stage, target, request_data):
     source = bundled_path('update-helper.exe')
     if not source.is_file():
         raise UpdateError('缺少更新安装组件，请获取完整的程序包。')
@@ -288,8 +316,7 @@ def start_installer(stage, target, release):
     helper = stage / 'update-helper.exe'
     shutil.copy2(source, helper)
     request = stage / 'install.json'
-    write_json(request, {'target': str(target), 'version': release['version'],
-                         'parent_pid': os.getpid(), 'application': APP_ID})
+    write_json(request, request_data)
     child = subprocess.Popen([str(helper), '--request', str(request)], cwd=stage,
                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     deadline = time.monotonic() + 20
