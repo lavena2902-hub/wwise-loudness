@@ -29,6 +29,10 @@ jobs:
         run: python source/test_updater.py
       - name: Verify feedback transport and states
         run: python source/test_feedback.py
+      - name: Verify hover menus and auxiliary windows
+        env:
+          WWISE_UI_LAYOUT_TESTS: '1'
+        run: python source/test_hover_menu.py
       - name: Acquire ffmpeg
         shell: pwsh
         run: |
