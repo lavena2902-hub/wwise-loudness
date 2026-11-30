@@ -55,6 +55,7 @@ import pipeline                                    # noqa: E402
 import event_report                                # noqa: E402
 import updater                                     # noqa: E402
 import feedback                                    # noqa: E402
+from hover_menu import HoverMenuBar                  # noqa: E402
 from pipeline import Pipeline, WaapiError, find_ffmpeg   # noqa: E402
 
 APP_TITLE = 'Wwise 响度与增益管理器'
@@ -155,6 +156,13 @@ class App:
         style.map('Panel.TCheckbutton', background=[('active', c['panel'])])
         style.configure('Quiet.TButton', padding=(6, 4), background=c['page'],
                         borderwidth=0, foreground=c['muted'])
+        style.configure('MenuHeading.TButton', padding=(10, 5), background=c['page'],
+                        borderwidth=0, foreground=c['ink'])
+        style.map('MenuHeading.TButton', background=[('pressed', c['select']), ('active', '#E7ECF4')])
+        style.configure('MenuItem.TButton', padding=(12, 8), anchor='w',
+                        background=c['panel'], borderwidth=0, foreground=c['ink'])
+        style.map('MenuItem.TButton', background=[('disabled', c['panel']), ('active', c['select'])],
+                  foreground=[('disabled', '#738093')])
         for kind in ('TCheckbutton', 'TRadiobutton'):
             style.configure(kind, padding=(0, 4), focuscolor=c['accent'])
             style.map(kind, background=[('active', c['page'])],
@@ -179,25 +187,31 @@ class App:
 
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(1, weight=1)
-        header = ttk.Frame(self.root, padding=(24, 14, 24, 12))
+        header = ttk.Frame(self.root, padding=(24, 4, 24, 12))
         header.grid(row=0, column=0, sticky='ew')
         header.columnconfigure(0, weight=1)
+        self.aux_menu = HoverMenuBar(header, self.root, c)
+        self.aux_menu.frame.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
+        edit_menu = self.aux_menu.add_menu('编辑', 'e')
+        settings_menu = self.aux_menu.add_menu('设置', 's')
+        view_menu = self.aux_menu.add_menu('查看', 'v')
+        self.help_menu = self.aux_menu.add_menu('帮助', 'h')
+        self.btn_revert = self.aux_menu.add_command(edit_menu, '撤回上次写入', self.on_revert, state='disabled')
+        self.undo_summary = self.aux_menu.add_note(edit_menu, '暂无可撤回的写入')
+        self.btn_advanced = self.aux_menu.add_command(settings_menu, '高级设置', self._show_advanced)
+        self.btn_log = self.aux_menu.add_command(view_menu, '操作日志', self._show_log)
+        self.btn_update = self.aux_menu.add_command(self.help_menu, '检查更新', self.on_updates)
+        self.btn_feedback = self.aux_menu.add_command(self.help_menu, '意见反馈', self.on_feedback)
         title = ttk.Frame(header)
-        title.grid(row=0, column=0, sticky='w')
+        title.grid(row=1, column=0, sticky='w')
         ttk.Label(title, text=APP_TITLE, style='Title.TLabel').pack(anchor='w')
         ttk.Label(title, text='v%s · 批量测量、核对预览，再写入工程' % self.update_info['version'], style='Hint.TLabel').pack(anchor='w', pady=(4, 0))
         connection = ttk.Frame(header)
-        connection.grid(row=0, column=1, sticky='e', padx=(16, 0))
+        connection.grid(row=1, column=1, sticky='e', padx=(16, 0))
         self.lbl_conn = ttk.Label(connection, text='未连接 Wwise', style='Hint.TLabel')
-        self.lbl_conn.grid(row=1, column=0, columnspan=4, sticky='e', pady=(4, 0))
+        self.lbl_conn.grid(row=1, column=0, sticky='e', pady=(4, 0))
         self.btn_connect = ttk.Button(connection, text='连接 Wwise', command=self.on_connect)
         self.btn_connect.grid(row=0, column=0)
-        self.btn_advanced = ttk.Button(connection, text='高级设置', command=self._show_advanced)
-        self.btn_advanced.grid(row=0, column=1, padx=(8, 0))
-        self.btn_update = ttk.Button(connection, text='检查更新', command=self.on_updates)
-        self.btn_update.grid(row=0, column=2, padx=(8, 0))
-        self.btn_feedback = ttk.Button(connection, text='意见反馈', command=self.on_feedback)
-        self.btn_feedback.grid(row=0, column=3, padx=(8, 0))
         self.host_var = tk.StringVar(value='127.0.0.1')
         self.port_var = tk.StringVar(value='8080')
         self.workers_var = tk.StringVar(value='6')
@@ -461,32 +475,40 @@ class App:
 
         footer = ttk.Frame(self.root, padding=(24, 10, 24, 12))
         footer.grid(row=2, column=0, sticky='ew')
-        footer.columnconfigure(1, weight=1)
-        self.btn_log = ttk.Button(footer, text='展开操作日志', command=self._toggle_log)
-        self.btn_log.grid(row=0, column=0, sticky='w')
+        footer.columnconfigure(0, weight=1)
         self.status_var = tk.StringVar(value='就绪')
         statusbar = ttk.Label(footer, textvariable=self.status_var, style='Hint.TLabel', wraplength=560)
-        statusbar.grid(row=0, column=1, sticky='ew', padx=16)
+        statusbar.grid(row=0, column=0, sticky='ew', padx=(0, 16))
         statusbar.bind('<Configure>', lambda e: statusbar.configure(wraplength=max(200, e.width)))
         self.lbl_progress = ttk.Label(footer, text='', style='Hint.TLabel')
-        self.lbl_progress.grid(row=0, column=2, padx=(0, 12))
-        self.btn_revert = ttk.Button(footer, text='撤回上次写入', command=self.on_revert, state='disabled')
-        self.btn_revert.grid(row=0, column=3, sticky='e')
-        self.undo_summary = ttk.Label(footer, text='', style='Hint.TLabel')
-        self.undo_summary.grid(row=1, column=3, sticky='e', pady=(4, 0))
+        self.lbl_progress.grid(row=0, column=1, sticky='e')
         self.progress = ttk.Progressbar(self.root, mode='determinate')
-        self.progress.grid(row=4, column=0, sticky='ew')
-        self.logframe = ttk.Frame(self.root, padding=(24, 0, 24, 12))
-        self.logframe.grid(row=3, column=0, sticky='ew')
-        self.logframe.grid_remove()
+        self.progress.grid(row=3, column=0, sticky='ew')
+        self.log_window = tk.Toplevel(self.root)
+        self.log_window.title('操作日志')
+        self.log_window.geometry('800x500')
+        self.log_window.minsize(560, 360)
+        self.log_window.withdraw()
+        self.log_window.transient(self.root)
+        self.log_window.protocol('WM_DELETE_WINDOW', self.log_window.withdraw)
+        self.log_window.bind('<Escape>', lambda event: self.log_window.withdraw())
+        log_panel = ttk.Frame(self.log_window, padding=24)
+        log_panel.pack(fill='both', expand=True)
+        ttk.Label(log_panel, text='操作日志', style='PageTitle.TLabel').pack(anchor='w')
+        ttk.Label(log_panel, text='记录本次运行的测量、写入和错误信息。', style='Hint.TLabel').pack(anchor='w', pady=(4, 16))
+        log_actions = ttk.Frame(log_panel)
+        log_actions.pack(side='bottom', fill='x', pady=(16, 0))
+        ttk.Button(log_actions, text='关闭', command=self.log_window.withdraw).pack(side='right')
+        ttk.Button(log_actions, text='复制日志', command=self._copy_log).pack(side='right', padx=(0, 8))
+        self.logframe = ttk.Frame(log_panel, style='Panel.TFrame')
+        self.logframe.pack(fill='both', expand=True)
         log_scroll = ttk.Scrollbar(self.logframe, orient='vertical')
-        self.txt = tk.Text(self.logframe, height=5, wrap='word', state='disabled',
+        self.txt = tk.Text(self.logframe, height=12, wrap='word', state='disabled',
                            font=('Microsoft YaHei UI', 9), background=c['panel'], foreground=c['ink'],
                            relief='flat', padx=12, pady=8, yscrollcommand=log_scroll.set)
         log_scroll.configure(command=self.txt.yview)
         log_scroll.pack(side='right', fill='y')
         self.txt.pack(fill='both', expand=True)
-        self.root.bind('<Configure>', self._resize_workspace, add='+')
 
         self.advanced_window = tk.Toplevel(self.root)
         self.advanced_window.title('高级设置')
@@ -539,22 +561,25 @@ class App:
         self.preview.xview_moveto(0)
 
     def _show_advanced(self):
+        if self.working:
+            return
         self.advanced_window.deiconify()
         self.advanced_window.lift()
 
-    def _toggle_log(self):
-        if self.logframe.winfo_manager():
-            self.logframe.grid_remove()
-            self.btn_log.configure(text='展开操作日志')
-        else:
-            self.logframe.grid()
-            self.btn_log.configure(text='收起操作日志')
+    def _show_log(self):
+        self.log_window.deiconify()
+        self.log_window.lift()
 
-    def _resize_workspace(self, event):
-        if event.widget == self.root:
-            rows = 2 if event.height < 760 else 5
-            if int(self.txt.cget('height')) != rows:
-                self.txt.configure(height=rows)
+    def _copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.txt.get('1.0', 'end-1c'))
+        self._status('操作日志已复制')
+
+    def _toggle_log(self):
+        if self.log_window.state() != 'withdrawn':
+            self.log_window.withdraw()
+        else:
+            self._show_log()
 
     def _settings_width(self, event):
         self.settings_canvas.itemconfigure(self._settings_window, width=event.width)
@@ -976,6 +1001,7 @@ class App:
             self.update_config = config
             self.available_release = None
             self.btn_update.configure(text='检查更新')
+            self.aux_menu.set_label(self.help_menu, '帮助')
             self.update_status_var.set('更新设置已保存，点击「检查更新」获取正式版本。')
             self._update_controls()
         except Exception as exc:
@@ -1102,6 +1128,7 @@ class App:
             self.update_status_var.set('发现新版本 v%s，可下载并更新。' % release['version'] if release else '当前 v%s 已是最新正式版本。' % self.update_info['version'])
             self._set_update_notes(release['notes'] or '发布者未提供本版本说明。' if release else '当前版本无需更新。')
             self.btn_update.configure(text='发现新版本' if release else '检查更新')
+            self.aux_menu.set_label(self.help_menu, '帮助（有更新）' if release else '帮助')
             self._update_controls()
         elif kind == 'update_progress':
             self.update_progress.configure(value=100 * item[1] / item[2] if item[2] else 0)
@@ -1320,7 +1347,7 @@ class App:
             self.undo_summary.configure(text='%s 条 · %s' % (info.get('count', '?'), info.get('time', '?')))
         else:
             self.btn_revert.configure(state='disabled', text='撤回上次写入')
-            self.undo_summary.configure(text='')
+            self.undo_summary.configure(text='暂无可撤回的写入')
 
     def _collect_targets(self):
         targets = {}

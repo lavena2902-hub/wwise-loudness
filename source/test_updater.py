@@ -238,10 +238,12 @@ class UpdaterTests(unittest.TestCase):
                     self.assertEqual(str(ui.btn_update['state']), 'disabled')
                     ui._set_buttons_working(False)
                 root.geometry('1040x680'); root.deiconify(); root.update()
-                header = ui.btn_update.master
-                title = header.master.grid_slaves(row=0, column=0)[0]
-                self.assertLessEqual(title.winfo_rootx() + title.winfo_width(), header.winfo_rootx())
-                self.assertLessEqual(header.winfo_rootx() + header.winfo_width(), root.winfo_rootx() + root.winfo_width())
+                connection = ui.btn_connect.master
+                title = connection.master.grid_slaves(row=1, column=0)[0]
+                self.assertLessEqual(title.winfo_rootx() + title.winfo_width(), connection.winfo_rootx())
+                self.assertLessEqual(connection.winfo_rootx() + connection.winfo_width(), root.winfo_rootx() + root.winfo_width())
+                self.assertEqual(ui.btn_update.winfo_toplevel(), ui.aux_menu.groups[ui.help_menu]['popup'])
+                self.assertFalse(ui.btn_update.winfo_ismapped())
         finally:
             root.destroy()
 
