@@ -44,8 +44,21 @@ def normalize_repo(value):
     if value.endswith('.git'):
         value = value[:-4]
     if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]+', value):
-        raise UpdateError('请填写公开 GitHub 仓库，例如 账号/仓库，或完整仓库地址。')
+        raise UpdateError('更新源配置无效，请联系发布者。')
     return value
+
+
+def public_message(message, repository=''):
+    """Keep update service addresses out of UI text, including network errors."""
+    message = str(message)
+    host = r'(?:[A-Za-z0-9-]+\.)*(?:github\.com|githubusercontent\.com)'
+    url = r'https?://' + host + r'(?::\d+)?(?:/[^\s<>\"\'）。，；]*)?'
+    message = re.sub(r'\[([^\]]+)\]\(' + url + r'\)', r'\1', message, flags=re.I)
+    message = re.sub(url, '更新服务', message, flags=re.I)
+    if repository:
+        message = re.sub(re.escape(repository), '更新源', message, flags=re.I)
+    message = re.sub(host, '更新服务', message, flags=re.I)
+    return message
 
 
 def bundled_path(name):
@@ -90,7 +103,7 @@ def trusted_url(url):
     parsed = urllib.parse.urlsplit(url)
     if (parsed.scheme != 'https' or parsed.hostname not in ALLOWED_HOSTS or
             parsed.username or parsed.password or parsed.port not in (None, 443)):
-        raise UpdateError('更新下载地址须使用 GitHub 的 HTTPS 服务。')
+        raise UpdateError('更新下载地址不受支持，请联系发布者。')
     return url
 
 
@@ -106,12 +119,12 @@ def open_url(url):
     try:
         return urllib.request.build_opener(SafeRedirect()).open(request, timeout=25)
     except urllib.error.HTTPError as exc:
-        messages = {404: '没有找到已发布的正式版本。请核对公开仓库地址及 Releases。',
-                    403: 'GitHub 暂时限制请求，或仓库无法公开访问。请稍后重试。',
+        messages = {404: '没有找到已发布的正式版本，请稍后重试或联系发布者。',
+                    403: '更新服务暂时无法访问，请稍后重试。',
                     429: '检查更新过于频繁，请稍后重试。'}
-        raise UpdateError(messages.get(exc.code, 'GitHub 请求失败，状态码 %s。' % exc.code)) from exc
+        raise UpdateError(messages.get(exc.code, '更新请求失败，状态码 %s。' % exc.code)) from exc
     except (urllib.error.URLError, OSError) as exc:
-        raise UpdateError('无法连接 GitHub，请检查网络后重试。%s' % exc) from exc
+        raise UpdateError('无法连接更新服务，请检查网络后重试。') from exc
 
 
 def fetch_json(url, limit=512 * 1024):

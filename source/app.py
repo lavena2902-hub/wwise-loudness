@@ -54,6 +54,7 @@ sys.path.insert(0, BASE)
 import pipeline                                    # noqa: E402
 import event_report                                # noqa: E402
 import updater                                     # noqa: E402
+import feedback                                    # noqa: E402
 from pipeline import Pipeline, WaapiError, find_ffmpeg   # noqa: E402
 
 APP_TITLE = 'Wwise 响度与增益管理器'
@@ -85,7 +86,7 @@ class App:
             self.update_config = updater.read_config(BASE)
         except Exception as exc:
             self.update_config = {**self.update_info, 'auto_check': True, 'last_check': 0}
-            self.update_config_error = '更新设置无法读取，请重新保存更新源：' + str(exc)
+            self.update_config_error = '更新设置无法读取，已使用内置更新源。请保存更新设置。'
         self.available_release = None
         self.update_check_running = False
         self.update_downloading = False
@@ -93,6 +94,7 @@ class App:
 
         self._build_ui()
         self._build_update_ui()
+        self._build_feedback_ui()
         self._render_write_report(self.last_write_report, select=False)
         self._poll_queue()
 
@@ -187,13 +189,15 @@ class App:
         connection = ttk.Frame(header)
         connection.grid(row=0, column=1, sticky='e', padx=(16, 0))
         self.lbl_conn = ttk.Label(connection, text='未连接 Wwise', style='Hint.TLabel')
-        self.lbl_conn.pack(side='left', padx=(0, 16))
+        self.lbl_conn.grid(row=1, column=0, columnspan=4, sticky='e', pady=(4, 0))
         self.btn_connect = ttk.Button(connection, text='连接 Wwise', command=self.on_connect)
-        self.btn_connect.pack(side='left')
+        self.btn_connect.grid(row=0, column=0)
         self.btn_advanced = ttk.Button(connection, text='高级设置', command=self._show_advanced)
-        self.btn_advanced.pack(side='left', padx=(8, 0))
+        self.btn_advanced.grid(row=0, column=1, padx=(8, 0))
         self.btn_update = ttk.Button(connection, text='检查更新', command=self.on_updates)
-        self.btn_update.pack(side='left', padx=(8, 0))
+        self.btn_update.grid(row=0, column=2, padx=(8, 0))
+        self.btn_feedback = ttk.Button(connection, text='意见反馈', command=self.on_feedback)
+        self.btn_feedback.grid(row=0, column=3, padx=(8, 0))
         self.host_var = tk.StringVar(value='127.0.0.1')
         self.port_var = tk.StringVar(value='8080')
         self.workers_var = tk.StringVar(value='6')
@@ -726,20 +730,13 @@ class App:
         panel = ttk.Frame(self.update_window, padding=(24, 20, 24, 16))
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(8, weight=1)
+        panel.rowconfigure(5, weight=1)
         header = ttk.Frame(panel)
         header.grid(row=0, column=0, sticky='ew', pady=(0, 16))
         ttk.Label(header, text='程序更新', style='PageTitle.TLabel').pack(side='left')
         ttk.Label(header, text='当前版本 v' + self.update_info['version'], style='Hint.TLabel').pack(side='right')
-        ttk.Label(panel, text='GitHub 更新仓库').grid(row=1, column=0, sticky='w')
-        self.update_repo_var = tk.StringVar(value=self.update_config['repository'])
-        self.update_repo_entry = ttk.Entry(panel, textvariable=self.update_repo_var)
-        self.update_repo_entry.grid(row=2, column=0, sticky='ew', pady=(6, 4))
-        repo_hint = ttk.Label(panel, text='公开仓库地址或「账号/仓库」；发布者设置好后，使用者无需更改。',
-                              style='Hint.TLabel', wraplength=512)
-        repo_hint.grid(row=3, column=0, sticky='ew')
         settings = ttk.Frame(panel)
-        settings.grid(row=4, column=0, sticky='ew', pady=(12, 0))
+        settings.grid(row=1, column=0, sticky='ew')
         self.update_auto_var = tk.BooleanVar(value=self.update_config['auto_check'])
         self.update_auto_check = ttk.Checkbutton(settings, text='启动时自动检查更新', variable=self.update_auto_var)
         self.update_auto_check.pack(side='left')
@@ -747,9 +744,9 @@ class App:
         self.btn_update_check.pack(side='right')
         self.btn_update_save = ttk.Button(settings, text='保存更新设置', command=self.on_save_update_config)
         self.btn_update_save.pack(side='right', padx=(8, 8))
-        self.update_status_var = tk.StringVar(value=self.update_config_error or '检查 GitHub Releases 中的正式版本。')
+        self.update_status_var = tk.StringVar(value=self.update_config_error or '点击「检查更新」获取最新正式版本。')
         status = ttk.Frame(panel)
-        status.grid(row=5, column=0, sticky='ew', pady=(16, 6))
+        status.grid(row=2, column=0, sticky='ew', pady=(16, 6))
         status.columnconfigure(0, weight=1)
         self.update_status_text = tk.Text(status, height=2, width=1, wrap='word', state='disabled',
             font=('Microsoft YaHei UI', 9), background=self.colors['page'], foreground=self.colors['muted'],
@@ -768,10 +765,10 @@ class App:
         self.update_status_var.trace_add('write', self._render_update_status)
         self._render_update_status()
         self.update_progress = ttk.Progressbar(panel, mode='determinate')
-        self.update_progress.grid(row=6, column=0, sticky='ew', pady=(0, 16))
-        ttk.Label(panel, text='更新说明', style='Section.TLabel').grid(row=7, column=0, sticky='w', pady=(0, 8))
+        self.update_progress.grid(row=3, column=0, sticky='ew', pady=(0, 16))
+        ttk.Label(panel, text='更新说明', style='Section.TLabel').grid(row=4, column=0, sticky='w', pady=(0, 8))
         notes = ttk.Frame(panel, style='Panel.TFrame')
-        notes.grid(row=8, column=0, sticky='nsew')
+        notes.grid(row=5, column=0, sticky='nsew')
         notes.columnconfigure(0, weight=1)
         notes.rowconfigure(0, weight=1)
         self.update_notes = tk.Text(notes, height=3, width=1, wrap='word', state='disabled',
@@ -786,7 +783,6 @@ class App:
         self.update_notes.tag_configure('version', font=('Microsoft YaHei UI', 10, 'bold'), spacing1=6, spacing3=4)
         self.update_notes.tag_configure('body', spacing3=4)
         self._set_update_notes('检查更新后，这里会显示新版说明。')
-        panel.bind('<Configure>', lambda event: repo_hint.configure(wraplength=max(1, event.width - 48)))
         # Fit fixed controls at the current Windows font/DPI scale.
         self.update_window.update_idletasks()
         min_width = max(560, settings.winfo_reqwidth() + 48)
@@ -797,14 +793,14 @@ class App:
     def _render_update_status(self, *_):
         self.update_status_text.configure(state='normal')
         self.update_status_text.delete('1.0', 'end')
-        self.update_status_text.insert('1.0', self.update_status_var.get())
+        self.update_status_text.insert('1.0', self._public_update_message(self.update_status_var.get()))
         self.update_status_text.configure(state='disabled')
         self.update_status_text.yview_moveto(0)
 
     def _set_update_notes(self, notes):
         self.update_notes.configure(state='normal')
         self.update_notes.delete('1.0', 'end')
-        for line in notes.splitlines():
+        for line in self._public_update_message(notes).splitlines():
             heading = re.match(r'^(#{1,6})\s+(.+?)\s*#*\s*$', line)
             tag = 'body'
             if heading:
@@ -813,6 +809,138 @@ class App:
             self.update_notes.insert('end', line + '\n', tag)
         self.update_notes.configure(state='disabled')
         self.update_notes.yview_moveto(0)
+
+    def _public_update_message(self, message):
+        return updater.public_message(message, self.update_config.get('repository', ''))
+
+    def _build_feedback_ui(self):
+        self.feedback_sending = False
+        self.feedback_sent = False
+        self.feedback_window = tk.Toplevel(self.root)
+        self.feedback_window.title('意见反馈')
+        self.feedback_window.withdraw()
+        self.feedback_window.transient(self.root)
+        self.feedback_window.configure(background=self.colors['page'])
+        self.feedback_window.protocol('WM_DELETE_WINDOW', self.feedback_window.withdraw)
+        footer = ttk.Frame(self.feedback_window, padding=(24, 0, 24, 20))
+        footer.pack(side='bottom', fill='x')
+        ttk.Separator(footer).pack(fill='x', pady=(0, 12))
+        actions = ttk.Frame(footer)
+        actions.pack(fill='x')
+        self.btn_feedback_send = ttk.Button(actions, text='发送反馈', style='Primary.TButton', command=self.on_send_feedback)
+        self.btn_feedback_send.pack(side='right')
+        self.btn_feedback_copy = ttk.Button(actions, text='复制反馈', command=self.on_copy_feedback)
+        self.btn_feedback_copy.pack(side='right', padx=(0, 8))
+        ttk.Button(actions, text='关闭', command=self.feedback_window.withdraw).pack(side='left')
+        panel = ttk.Frame(self.feedback_window, padding=(24, 20, 24, 16))
+        panel.pack(fill='both', expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(6, weight=1)
+        ttk.Label(panel, text='意见反馈', style='PageTitle.TLabel').grid(row=0, column=0, sticky='w')
+        hint = ttk.Label(panel, text='直接发送给开发者。仅提交填写的内容和程序版本，不上传工程或日志。',
+                         style='Hint.TLabel', wraplength=512)
+        hint.grid(row=1, column=0, sticky='ew', pady=(6, 16))
+        ttk.Label(panel, text='反馈标题（必填，最多 80 字）').grid(row=2, column=0, sticky='w')
+        self.feedback_title_var = tk.StringVar()
+        self.feedback_title_entry = ttk.Entry(panel, textvariable=self.feedback_title_var)
+        self.feedback_title_entry.grid(row=3, column=0, sticky='ew', pady=(6, 12))
+        ttk.Label(panel, text='联系邮箱（选填，方便回复）').grid(row=4, column=0, sticky='w')
+        self.feedback_email_var = tk.StringVar()
+        self.feedback_email_entry = ttk.Entry(panel, textvariable=self.feedback_email_var)
+        self.feedback_email_entry.grid(row=5, column=0, sticky='ew', pady=(6, 12))
+        content_group = ttk.Frame(panel)
+        content_group.grid(row=6, column=0, sticky='nsew')
+        content_group.columnconfigure(0, weight=1)
+        content_group.rowconfigure(1, weight=1)
+        ttk.Label(content_group, text='反馈内容（必填）').grid(row=0, column=0, sticky='w', pady=(0, 6))
+        self.feedback_text = tk.Text(content_group, height=8, width=1, wrap='word', undo=True,
+            font=('Microsoft YaHei UI', 10), background=self.colors['panel'], foreground=self.colors['ink'],
+            relief='flat', highlightthickness=1, highlightbackground=self.colors['line'],
+            highlightcolor=self.colors['accent'], padx=12, pady=10,
+            selectbackground=self.colors['select'], selectforeground=self.colors['ink'])
+        self.feedback_text.grid(row=1, column=0, sticky='nsew')
+        scroll = ttk.Scrollbar(content_group, orient='vertical', command=self.feedback_text.yview)
+        scroll.grid(row=1, column=1, sticky='ns')
+        self.feedback_text.configure(yscrollcommand=scroll.set)
+        # Tab moves to the next control; Ctrl+Tab inserts a tab in the text.
+        self.feedback_text.bind('<Tab>', lambda event: (event.widget.tk_focusNext().focus_set(), 'break')[1])
+        self.feedback_text.bind('<Shift-Tab>', lambda event: (event.widget.tk_focusPrev().focus_set(), 'break')[1])
+        self.feedback_status_var = tk.StringVar(value='可以描述操作步骤、遇到的问题，或希望新增的功能。')
+        self.feedback_status = ttk.Label(panel, textvariable=self.feedback_status_var, style='Hint.TLabel', wraplength=512)
+        self.feedback_status.grid(row=7, column=0, sticky='ew', pady=(12, 0))
+        panel.bind('<Configure>', lambda event: [label.configure(wraplength=max(1, event.width - 48))
+                                                for label in (hint, self.feedback_status)])
+        for var in (self.feedback_title_var, self.feedback_email_var):
+            var.trace_add('write', self._feedback_changed)
+        self.feedback_text.bind('<<Modified>>', self._feedback_text_changed)
+        self.feedback_window.update_idletasks()
+        min_width = max(560, actions.winfo_reqwidth() + 48)
+        min_height = max(560, panel.winfo_reqheight() + footer.winfo_reqheight())
+        self.feedback_window.minsize(min_width, min_height)
+        self.feedback_window.geometry('%dx%d' % (max(640, min_width), max(620, min_height)))
+
+    def on_feedback(self):
+        self.feedback_window.deiconify()
+        self.feedback_window.lift()
+        if not self.feedback_sending:
+            self.feedback_title_entry.focus_set()
+
+    def _feedback_text_changed(self, event=None):
+        if self.feedback_text.edit_modified():
+            self.feedback_text.edit_modified(False)
+            self._feedback_changed()
+
+    def _feedback_changed(self, *_):
+        if self.feedback_sending:
+            return
+        self.feedback_sent = False
+        self.feedback_status_var.set('仅提交填写的内容和程序版本；反馈内容最多 %s 字。' % feedback.MAX_CONTENT_CHARS)
+        self.btn_feedback_send.configure(state='normal')
+
+    def _feedback_payload(self):
+        return feedback.compose(self.feedback_title_var.get(), self.feedback_text.get('1.0', 'end-1c'),
+                                self.update_info['version'], self.feedback_email_var.get())
+
+    def _feedback_controls(self):
+        for widget in (self.feedback_title_entry, self.feedback_email_entry, self.feedback_text):
+            widget.configure(state='disabled' if self.feedback_sending else 'normal')
+        self.btn_feedback_send.configure(text='正在发送…' if self.feedback_sending else '发送反馈',
+            state='disabled' if self.feedback_sending or self.feedback_sent else 'normal')
+
+    def on_copy_feedback(self):
+        try:
+            payload = self._feedback_payload()
+        except feedback.FeedbackError as exc:
+            self.feedback_status_var.set(str(exc))
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(feedback.plain_text(payload))
+        self.feedback_status_var.set('反馈已复制。' + ('仍在等待提交结果。' if self.feedback_sending else ''))
+
+    def on_send_feedback(self):
+        if self.feedback_sending or self.feedback_sent:
+            return
+        if self.update_downloading:
+            self.feedback_status_var.set('正在安装更新，请更新完成后再发送反馈。')
+            return
+        try:
+            payload = self._feedback_payload()
+            feedback.validate_endpoint(feedback.ENDPOINT)
+        except feedback.FeedbackError as exc:
+            self.feedback_status_var.set(str(exc))
+            return
+        self.feedback_sending = True
+        self.feedback_status_var.set('正在发送反馈，请稍候…')
+        self._feedback_controls()
+        def worker():
+            try:
+                feedback.submit(payload)
+                self.q.put(('feedback_sent',))
+            except feedback.FeedbackError as exc:
+                self.q.put(('feedback_failed', str(exc)))
+            except Exception:
+                self.q.put(('feedback_failed', '提交结果未确认，内容已保留，请稍后重试。'))
+        threading.Thread(target=worker, daemon=True).start()
 
     def _close_update_window(self):
         if self.update_downloading:
@@ -823,7 +951,7 @@ class App:
         if not hasattr(self, 'update_window'):
             return
         busy = self.update_check_running or self.update_downloading or self.working
-        for widget in (self.update_repo_entry, self.update_auto_check, self.btn_update_save, self.btn_update_check):
+        for widget in (self.update_auto_check, self.btn_update_save, self.btn_update_check):
             widget.configure(state='disabled' if busy else 'normal')
         self.btn_update_install.configure(state='normal' if self.available_release and not busy and getattr(sys, 'frozen', False) else 'disabled')
         self.btn_update_cancel.configure(state='normal' if self.update_downloading else 'disabled')
@@ -834,20 +962,18 @@ class App:
         self.update_window.deiconify()
         self.update_window.lift()
         if not self.update_config['repository']:
-            self.update_status_var.set('尚未设置更新源，请填写发布者提供的公开 GitHub 仓库并保存。')
+            self.update_status_var.set('此版本未配置更新服务，请通过「意见反馈」联系发布者。')
         elif not self.update_check_running and not self.available_release:
             self.on_check_update()
 
     def on_save_update_config(self):
-        if self.working or self.update_check_running:
+        if self.working or self.update_check_running or self.update_downloading:
             return
         try:
-            repository = updater.normalize_repo(self.update_repo_var.get())
-            config = {**self.update_config, 'repository': repository,
+            config = {**self.update_config,
                       'auto_check': self.update_auto_var.get(), 'last_check': 0}
             updater.save_config(BASE, config)
             self.update_config = config
-            self.update_repo_var.set(repository)
             self.available_release = None
             self.btn_update.configure(text='检查更新')
             self.update_status_var.set('更新设置已保存，点击「检查更新」获取正式版本。')
@@ -865,7 +991,7 @@ class App:
         if self.working or self.update_check_running or self.update_downloading:
             return
         if not self.update_config['repository']:
-            self.update_status_var.set('请先填写并保存公开 GitHub 仓库。')
+            self.update_status_var.set('此版本未配置更新服务，请通过「意见反馈」联系发布者。')
             return
         self.update_check_running = True
         self.update_status_var.set('正在检查更新…')
@@ -959,14 +1085,19 @@ class App:
 
     def _handle_msg(self, item):
         kind = item[0]
-        if kind == 'update_checked':
+        if kind in ('feedback_sent', 'feedback_failed'):
+            self.feedback_sending = False
+            self.feedback_sent = kind == 'feedback_sent'
+            self.feedback_status_var.set('反馈已提交，谢谢你的反馈。' if self.feedback_sent else item[1])
+            self._feedback_controls()
+        elif kind == 'update_checked':
             self.update_check_running = False
             self.available_release = item[1]
             self.update_config['last_check'] = time.time()
             try:
                 updater.save_config(BASE, self.update_config)
             except Exception as exc:
-                self._append_log('更新检查设置未保存：' + str(exc))
+                self._append_log('更新检查设置未保存：' + self._public_update_message(exc))
             release = self.available_release
             self.update_status_var.set('发现新版本 v%s，可下载并更新。' % release['version'] if release else '当前 v%s 已是最新正式版本。' % self.update_info['version'])
             self._set_update_notes(release['notes'] or '发布者未提供本版本说明。' if release else '当前版本无需更新。')
@@ -980,7 +1111,7 @@ class App:
             self.update_downloading = False
             self.update_check_running = False
             self.update_status_var.set(item[1])
-            self._append_log('程序更新：' + item[1])
+            self._append_log('程序更新：' + self._public_update_message(item[1]))
             if downloading:
                 self._set_buttons_working(False)
             self._update_controls()
