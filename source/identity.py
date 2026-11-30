@@ -98,6 +98,26 @@ internal interface WwiseShellLinkW {
 }
 
 public sealed class WwiseShortcutFile : IDisposable {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint capacity);
+    public static string CanonicalPath(string path) {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        string probe = Path.GetFullPath(path);
+        var suffix = new System.Collections.Generic.Stack<string>();
+        while (true) {
+            var buffer = new StringBuilder(32768);
+            uint size = GetLongPathName(probe, buffer, (uint)buffer.Capacity);
+            if (size > 0 && size < buffer.Capacity) {
+                string result = buffer.ToString();
+                while (suffix.Count > 0) result = Path.Combine(result, suffix.Pop());
+                return result;
+            }
+            string parent = Path.GetDirectoryName(probe);
+            if (string.IsNullOrEmpty(parent) || parent == probe) return Path.GetFullPath(path);
+            suffix.Push(Path.GetFileName(probe));
+            probe = parent;
+        }
+    }
     private WwiseShellLinkW link;
     private readonly string fileName;
     public WwiseShortcutFile(string path) {
@@ -137,6 +157,7 @@ $RequestPath = $env:WWISE_SHORTCUT_REQUEST
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 $request = Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$oldTarget = [WwiseShortcutFile]::CanonicalPath($request.old)
 $updated = [System.Collections.Generic.List[string]]::new()
 $errors = [System.Collections.Generic.List[string]]::new()
 foreach ($root in $request.roots) {
@@ -146,10 +167,10 @@ foreach ($root in $request.roots) {
         $shortcut = $null
         try {
             $shortcut = [WwiseShortcutFile]::new($file.FullName)
-            if (-not [string]::Equals($shortcut.TargetPath, $request.old, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (-not [string]::Equals([WwiseShortcutFile]::CanonicalPath($shortcut.TargetPath), $oldTarget, [StringComparison]::OrdinalIgnoreCase)) { continue }
             $shortcut.TargetPath = $request.new
             $shortcut.WorkingDirectory = [IO.Path]::GetDirectoryName($request.new)
-            if ([string]::Equals(($shortcut.IconLocation -split ',')[0], $request.old, [StringComparison]::OrdinalIgnoreCase)) {
+            if ([string]::Equals([WwiseShortcutFile]::CanonicalPath(($shortcut.IconLocation -split ',')[0]), $oldTarget, [StringComparison]::OrdinalIgnoreCase)) {
                 $shortcut.IconLocation = $request.new + ',0'
             }
             $shortcut.Description = 'Wwise 响度与增益管理器'

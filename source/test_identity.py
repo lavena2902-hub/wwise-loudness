@@ -172,7 +172,7 @@ if (-not $Read) {
     $result=@{}
     foreach($file in Get-ChildItem -LiteralPath $request.folder -Filter '*.lnk') {
         $link=[WwiseShortcutFile]::new($file.FullName)
-        $result[$file.BaseName]=@{target=$link.TargetPath;args=$link.Arguments}
+        $result[$file.BaseName]=@{target=$link.TargetPath;args=$link.Arguments;canonical=[WwiseShortcutFile]::CanonicalPath($link.TargetPath)}
         $link.Dispose()
     }
     $result | ConvertTo-Json -Compress
@@ -182,12 +182,13 @@ if (-not $Read) {
         environment = {**os.environ, 'WWISE_SHORTCUT_REQUEST': str(request)}
         created = subprocess.run(command, env=environment, capture_output=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
         self.assertEqual(created.returncode, 0, created.stderr)
+        before=subprocess.run(command, env={**environment, 'WWISE_SHORTCUT_READ': '1'}, check=True,capture_output=True,encoding='utf-8',errors='replace',creationflags=subprocess.CREATE_NO_WINDOW)
         result=identity.repair_shortcuts(old,new,roots=[folder])
         self.assertEqual(result['errors'], [])
-        self.assertEqual(len(result['updated']), 1)
+        self.assertEqual(len(result['updated']), 1, json.dumps({'requested':str(old),'canonical':str(old.resolve()),'before':json.loads(before.stdout),'result':result}, ensure_ascii=False))
         read=subprocess.run(command, env={**environment, 'WWISE_SHORTCUT_READ': '1'}, check=True,capture_output=True,encoding='utf-8',errors='replace',creationflags=subprocess.CREATE_NO_WINDOW)
         links=json.loads(read.stdout)
-        self.assertEqual(links['匹配']['target'],str(new))
+        self.assertEqual(Path(links['匹配']['target']).resolve(),new.resolve())
         self.assertEqual(links['匹配']['args'],'--preserve argument')
         self.assertEqual(links['其他']['target'],r'C:\Windows\notepad.exe')
 
