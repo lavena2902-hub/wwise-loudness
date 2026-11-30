@@ -159,6 +159,39 @@ class MenuBehaviorTests(unittest.TestCase):
         ui.root.clipboard_append.assert_called_once_with('测量完成\n写入已验证')
         self.assertEqual(ui.pipe.mock_calls, [])
 
+    def test_edit_windows_reopen_without_resetting_content_or_user_position(self):
+        import app
+        ui = app.App.__new__(app.App)
+        ui.pipe = Mock()
+        for name, action in (('reset_window', ui._show_reset),
+                             ('probability_window', ui._show_probability),
+                             ('write_events_window', ui._show_write_events)):
+            window = Mock()
+            window._shown_once = True
+            setattr(ui, name, window)
+            action()
+            window.withdraw()
+            action()
+            self.assertEqual(window.deiconify.call_count, 2)
+            self.assertEqual(window.lift.call_count, 2)
+            window.geometry.assert_not_called()
+            window.destroy.assert_not_called()
+            window.grab_set.assert_not_called()
+        self.assertEqual(ui.pipe.mock_calls, [])
+
+    def test_edit_window_uses_native_drag_resize_and_close_without_destroy(self):
+        import app
+        ui = app.App.__new__(app.App)
+        ui.root, ui.colors = Mock(), {'page': '#F3F5F8'}
+        with patch.object(app.tk, 'Toplevel') as create_window, patch.object(app.ttk, 'Frame'):
+            window, _ = ui._make_edit_window('增益归零', (680, 440), (620, 380))
+        window.resizable.assert_called_once_with(True, True)
+        window.transient.assert_called_once_with(ui.root)
+        window.protocol.assert_called_once_with('WM_DELETE_WINDOW', window.withdraw)
+        window.overrideredirect.assert_not_called()
+        window.grab_set.assert_not_called()
+        window.destroy.assert_not_called()
+
 
 @unittest.skipUnless(os.environ.get('WWISE_UI_LAYOUT_TESTS') == '1', 'Tk layout checks run on isolated CI only')
 class MenuLayoutTests(unittest.TestCase):
@@ -190,17 +223,50 @@ class MenuLayoutTests(unittest.TestCase):
                                 self.assertGreaterEqual(item.winfo_width(), item.winfo_reqwidth())
                                 self.assertLessEqual(item.winfo_rooty() + item.winfo_height(), popup.winfo_rooty() + popup.winfo_height())
                             ui.aux_menu.close()
-                        for action in (ui.btn_advanced, ui.btn_update, ui.btn_feedback, ui.btn_log, ui.btn_revert):
+                        for action in (ui.btn_advanced, ui.btn_update, ui.btn_feedback, ui.btn_log, ui.btn_revert,
+                                       ui.btn_reset_window, ui.btn_probability_window, ui.btn_write_events_window):
                             self.assertFalse(action.winfo_ismapped())
                         table_size = ui.preview.winfo_width(), ui.preview.winfo_height()
                         ui._show_log(); root.update()
                         self.assertEqual(table_size, (ui.preview.winfo_width(), ui.preview.winfo_height()))
                         ui.log_window.withdraw()
+                self.assertEqual([item['text'] for item in ui.aux_menu.groups[ui.edit_menu]['items']],
+                                 ['增益归零', '概率修改', '写入事件名单', '撤回上次写入'])
+                self.assertFalse(any(isinstance(child, app.ttk.Notebook) for child in root.winfo_children()))
+                ui.prob_var.set('37')
+                ui.reset_volume.set(False)
+                table_size = ui.preview.winfo_width(), ui.preview.winfo_height()
+                for action, window, content in (
+                        (ui.btn_reset_window, ui.reset_window, ui.reset_page),
+                        (ui.btn_probability_window, ui.probability_window, ui.prob_page),
+                        (ui.btn_write_events_window, ui.write_events_window, ui.write_events_page)):
+                    self.assertEqual(window.state(), 'withdrawn')
+                    action.invoke(); root.update()
+                    self.assertTrue(content.winfo_ismapped())
+                    self.assertEqual(window.winfo_toplevel(), content.winfo_toplevel())
+                    self.assertFalse(window.overrideredirect())
+                    self.assertEqual(window.resizable(), (1, 1))
+                    self.assertEqual(root.grab_current(), None)
+                    self.assertEqual(table_size, (ui.preview.winfo_width(), ui.preview.winfo_height()))
+                    self.assertTrue(ui.btn_measure.winfo_ismapped() and ui.btn_apply.winfo_ismapped())
+                    window.geometry('+100+120'); root.update()
+                    user_position = window.winfo_x(), window.winfo_y()
+                    window.tk.call(window.protocol('WM_DELETE_WINDOW')); root.update()
+                    self.assertEqual(window.state(), 'withdrawn')
+                    action.invoke(); root.update()
+                    self.assertEqual(user_position, (window.winfo_x(), window.winfo_y()))
+                    window.withdraw()
+                self.assertEqual(ui.prob_var.get(), '37')
+                self.assertFalse(ui.reset_volume.get())
                 ui.pipe = SimpleNamespace(client=object(), has_undo=lambda: True,
                                           undo_info=lambda: {'count': 3, 'time': '测试'})
                 ui.has_selection = ui.has_plan = ui.has_preview = True
                 ui._set_buttons_working(True)
                 for action in (ui.btn_advanced, ui.btn_update, ui.btn_revert):
+                    self.assertEqual(str(action['state']), 'disabled')
+                for action in (ui.btn_reset_window, ui.btn_probability_window, ui.btn_write_events_window):
+                    self.assertEqual(str(action['state']), 'normal')
+                for action in (ui.btn_reset, ui.btn_prob, ui.btn_event_export):
                     self.assertEqual(str(action['state']), 'disabled')
                 self.assertEqual(str(ui.btn_log['state']), 'normal')
                 ui._set_buttons_working(False)

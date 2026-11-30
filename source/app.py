@@ -167,11 +167,6 @@ class App:
             style.configure(kind, padding=(0, 4), focuscolor=c['accent'])
             style.map(kind, background=[('active', c['page'])],
                       foreground=[('disabled', '#738093')])
-        style.configure('TNotebook', background=c['page'], borderwidth=0)
-        style.configure('TNotebook.Tab', padding=(18, 10), background=c['page'],
-                        foreground=c['muted'], font=('Microsoft YaHei UI', 10, 'bold'))
-        style.map('TNotebook.Tab', background=[('selected', c['panel']), ('active', '#E7ECF4')],
-                  foreground=[('selected', c['accent'])])
         style.configure('Treeview', background=c['panel'], fieldbackground=c['panel'],
                         foreground=c['ink'], rowheight=34, borderwidth=0,
                         font=('Microsoft YaHei UI', 9))
@@ -192,12 +187,15 @@ class App:
         header.columnconfigure(0, weight=1)
         self.aux_menu = HoverMenuBar(header, self.root, c)
         self.aux_menu.frame.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
-        edit_menu = self.aux_menu.add_menu('编辑', 'e')
+        self.edit_menu = self.aux_menu.add_menu('编辑', 'e')
         settings_menu = self.aux_menu.add_menu('设置', 's')
         view_menu = self.aux_menu.add_menu('查看', 'v')
         self.help_menu = self.aux_menu.add_menu('帮助', 'h')
-        self.btn_revert = self.aux_menu.add_command(edit_menu, '撤回上次写入', self.on_revert, state='disabled')
-        self.undo_summary = self.aux_menu.add_note(edit_menu, '暂无可撤回的写入')
+        self.btn_reset_window = self.aux_menu.add_command(self.edit_menu, '增益归零', self._show_reset)
+        self.btn_probability_window = self.aux_menu.add_command(self.edit_menu, '概率修改', self._show_probability)
+        self.btn_write_events_window = self.aux_menu.add_command(self.edit_menu, '写入事件名单', self._show_write_events)
+        self.btn_revert = self.aux_menu.add_command(self.edit_menu, '撤回上次写入', self.on_revert, state='disabled')
+        self.undo_summary = self.aux_menu.add_note(self.edit_menu, '暂无可撤回的写入')
         self.btn_advanced = self.aux_menu.add_command(settings_menu, '高级设置', self._show_advanced)
         self.btn_log = self.aux_menu.add_command(view_menu, '操作日志', self._show_log)
         self.btn_update = self.aux_menu.add_command(self.help_menu, '检查更新', self.on_updates)
@@ -222,16 +220,12 @@ class App:
         self.metric_var = tk.StringVar(value='momentary')
         self.reduce_var = tk.BooleanVar(value=True)
 
-        self.tabs = ttk.Notebook(self.root)
-        self.tabs.grid(row=1, column=0, sticky='nsew', padx=20)
-        loud_page = ttk.Frame(self.tabs)
-        reset_page = ttk.Frame(self.tabs, padding=24)
-        prob_page = ttk.Frame(self.tabs, padding=24)
-        self.write_events_page = ttk.Frame(self.tabs, padding=16, style='Panel.TFrame')
-        self.tabs.add(loud_page, text='响度调整')
-        self.tabs.add(reset_page, text='增益归零')
-        self.tabs.add(prob_page, text='概率修改')
-        self.tabs.add(self.write_events_page, text='写入事件名单')
+        loud_page = ttk.Frame(self.root)
+        loud_page.grid(row=1, column=0, sticky='nsew', padx=20)
+        self.reset_window, reset_page = self._make_edit_window('增益归零', (680, 440), (620, 380))
+        self.probability_window, prob_page = self._make_edit_window('概率修改', (680, 400), (620, 360))
+        self.write_events_window, self.write_events_page = self._make_edit_window(
+            '写入事件名单', (1000, 620), (860, 460), padding=16, style='Panel.TFrame')
         self.settings_page = loud_page
         self.reset_page = reset_page
         self.prob_page = prob_page
@@ -389,7 +383,7 @@ class App:
         self.btn_apply.grid(row=0, column=2)
 
         ttk.Label(reset_page, text='选中对象增益归零', style='PageTitle.TLabel').pack(anchor='w')
-        ttk.Label(reset_page, text='直接读取 Wwise 当前选区，仅处理选中对象本身。', style='Hint.TLabel').pack(anchor='w', pady=(6, 24))
+        self._window_hint(reset_page, '直接读取 Wwise 当前选区，仅处理选中对象本身。', pady=(6, 24))
         self.reset_makeup = tk.BooleanVar(value=True)
         self.reset_volume = tk.BooleanVar(value=True)
         for text, var in [('Make-Up Gain', self.reset_makeup), ('Voice Volume', self.reset_volume)]:
@@ -398,12 +392,10 @@ class App:
             self._ui_inputs.append(cb)
         self.btn_reset = ttk.Button(reset_page, text='预览增益归零', command=self.on_reset, state='disabled')
         self.btn_reset.pack(anchor='w', pady=(20, 12))
-        self.reset_hint = ttk.Label(reset_page, text='请先连接 Wwise，再选择需要归零的对象。', style='Hint.TLabel')
-        self.reset_hint.pack(anchor='w', pady=(0, 16))
-        ttk.Label(reset_page, text='预览确认后归零，并回读验证。\n支持 Sound、音乐对象、音频容器、Actor-Mixer 和 Bus；不处理源 VolumeOffset。\n归零后如需调整响度，请重新读取选区并测量。',
-                  style='Hint.TLabel', wraplength=760).pack(anchor='w')
+        self.reset_hint = self._window_hint(reset_page, '请先连接 Wwise，再选择需要归零的对象。', pady=(0, 16))
+        self._window_hint(reset_page, '预览确认后归零，并回读验证。\n支持 Sound、音乐对象、音频容器、Actor-Mixer 和 Bus；不处理源 VolumeOffset。\n归零后如需调整响度，请重新读取选区并测量。')
         ttk.Label(prob_page, text='Play Action 概率', style='PageTitle.TLabel').pack(anchor='w')
-        ttk.Label(prob_page, text='独立操作。只调整响度时，无需启用此功能。', style='Hint.TLabel').pack(anchor='w', pady=(6, 24))
+        self._window_hint(prob_page, '独立操作。只调整响度时，无需启用此功能。', pady=(6, 24))
         self.prob_enabled = tk.BooleanVar(value=False)
         self.prob_chk = ttk.Checkbutton(prob_page, text='启用概率修改', variable=self.prob_enabled,
                                         command=lambda: self._set_buttons_working(self.working))
@@ -416,9 +408,8 @@ class App:
         self.prob_entry.pack(side='left')
         self.btn_prob = ttk.Button(probrow, text='预览 / 写入概率', command=self.on_probability, state='disabled')
         self.btn_prob.pack(side='left', padx=12)
-        self.prob_hint = ttk.Label(prob_page, text='请先连接 Wwise，并在响度页读取选区。', style='Hint.TLabel')
-        self.prob_hint.pack(anchor='w', pady=(0, 8))
-        ttk.Label(prob_page, text='在响度页读取选区后，查找指向 Sound、Music Track 或上级音乐容器的 Play Action。\n写入前会显示匹配路径和前后数值。', style='Hint.TLabel', wraplength=760).pack(anchor='w', pady=12)
+        self.prob_hint = self._window_hint(prob_page, '请先连接 Wwise，并在主界面读取选区。', pady=(0, 8))
+        self._window_hint(prob_page, '在主界面读取选区后，查找指向 Sound、Music Track 或上级音乐容器的 Play Action。\n写入前会显示匹配路径和前后数值。', pady=12)
 
         receipt = self.write_events_page
         receipt.columnconfigure(0, weight=1)
@@ -565,6 +556,55 @@ class App:
             return
         self.advanced_window.deiconify()
         self.advanced_window.lift()
+
+    def _make_edit_window(self, title, size, minimum, padding=24, style='TFrame'):
+        """Keep editable content in owned, movable windows without a modal grab."""
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.title(title)
+        window.geometry('%dx%d' % size)
+        window.minsize(*minimum)
+        window.resizable(True, True)
+        window.transient(self.root)
+        window.configure(background=self.colors['page'])
+        window.protocol('WM_DELETE_WINDOW', window.withdraw)
+        window.bind('<Escape>', lambda event: window.withdraw())
+        panel = ttk.Frame(window, padding=padding, style=style)
+        panel.pack(fill='both', expand=True)
+        window._content_panel = panel
+        window._initial_size = size
+        window._minimum_size = minimum
+        window._shown_once = False
+        return window, panel
+
+    def _window_hint(self, parent, text, pady=0):
+        label = ttk.Label(parent, text=text, style='Hint.TLabel', wraplength=560)
+        label.pack(anchor='w', fill='x', pady=pady)
+        label.bind('<Configure>', lambda event: label.configure(wraplength=max(200, event.width)))
+        return label
+
+    def _show_edit_window(self, window):
+        if not window._shown_once:
+            window.update_idletasks()
+            panel = window._content_panel
+            width = max(window._initial_size[0], panel.winfo_reqwidth())
+            height = max(window._initial_size[1], panel.winfo_reqheight())
+            window.minsize(max(window._minimum_size[0], panel.winfo_reqwidth()),
+                           max(window._minimum_size[1], panel.winfo_reqheight()))
+            window.geometry('%dx%d+%d+%d' % (width, height,
+                            self.root.winfo_rootx() + 40, self.root.winfo_rooty() + 80))
+            window._shown_once = True
+        window.deiconify()
+        window.lift()
+
+    def _show_reset(self):
+        self._show_edit_window(self.reset_window)
+
+    def _show_probability(self):
+        self._show_edit_window(self.probability_window)
+
+    def _show_write_events(self):
+        self._show_edit_window(self.write_events_window)
 
     def _show_log(self):
         self.log_window.deiconify()
@@ -1321,8 +1361,8 @@ class App:
         self.reset_hint.configure(text='正在处理，请稍候。' if on else
             '在 Wwise 中选好对象，再预览需要归零的属性。' if connected else '请先连接 Wwise，再选择需要归零的对象。')
         self.prob_hint.configure(text='正在处理，请稍候。' if on else
-            '请先连接 Wwise，并在响度页读取选区。' if not connected else
-            '请在响度页读取选区。' if not self.has_selection else
+            '请先连接 Wwise，并在主界面读取选区。' if not connected else
+            '请在主界面读取选区。' if not self.has_selection else
             '勾选启用后，输入 Probability 并查看写入预览。' if not self.prob_enabled.get() else
             '先核对匹配的 Play Action，再确认写入。')
         if on:
@@ -1689,7 +1729,7 @@ class App:
             self.event_file_var.set(report.get('xlsx_path') or 'Excel 自动保存失败，请点击「另存 Excel」。')
             self.event_detail_var.set('此名单记录本次写入时的改动。选择一行查看完整 Event 名称与路径。')
             if select:
-                self.tabs.select(self.write_events_page)
+                self._show_write_events()
         if self.event_filter_var.get():
             self.event_filter_var.set('')
         else:
