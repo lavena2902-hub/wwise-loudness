@@ -63,20 +63,89 @@ def rename_installation(target, version, health_check=lambda *_: None):
     return new
 
 
+
+SHORTCUT_API = r'''
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+internal class WwiseShellLink {}
+
+[ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface WwiseShellLinkW {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int capacity, IntPtr findData, uint flags);
+    void GetIDList(out IntPtr list);
+    void SetIDList(IntPtr list);
+    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity);
+    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string value);
+    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity);
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string value);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity);
+    void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string value);
+    void GetHotkey(out short value);
+    void SetHotkey(short value);
+    void GetShowCmd(out int value);
+    void SetShowCmd(int value);
+    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int capacity, out int index);
+    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+    void Resolve(IntPtr window, uint flags);
+    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+}
+
+public sealed class WwiseShortcutFile : IDisposable {
+    private WwiseShellLinkW link;
+    private readonly string fileName;
+    public WwiseShortcutFile(string path) {
+        fileName = Path.GetFullPath(path);
+        link = (WwiseShellLinkW)new WwiseShellLink();
+        try { if (File.Exists(fileName)) ((IPersistFile)link).Load(fileName, 0); }
+        catch { Dispose(); throw; }
+    }
+    public string TargetPath {
+        get { var b = new StringBuilder(32768); link.GetPath(b, b.Capacity, IntPtr.Zero, 4); return b.ToString(); }
+        set { link.SetPath(value); }
+    }
+    public string WorkingDirectory {
+        get { var b = new StringBuilder(32768); link.GetWorkingDirectory(b, b.Capacity); return b.ToString(); }
+        set { link.SetWorkingDirectory(value); }
+    }
+    public string Arguments {
+        get { var b = new StringBuilder(32768); link.GetArguments(b, b.Capacity); return b.ToString(); }
+        set { link.SetArguments(value); }
+    }
+    public string Description {
+        get { var b = new StringBuilder(32768); link.GetDescription(b, b.Capacity); return b.ToString(); }
+        set { link.SetDescription(value); }
+    }
+    public string IconLocation {
+        get { var b = new StringBuilder(32768); int i; link.GetIconLocation(b, b.Capacity, out i); return b.ToString() + "," + i; }
+        set { int comma = value.LastIndexOf(','); int i; if (comma >= 0 && int.TryParse(value.Substring(comma + 1), out i)) link.SetIconLocation(value.Substring(0, comma), i); else link.SetIconLocation(value, 0); }
+    }
+    public void Save() { ((IPersistFile)link).Save(fileName, true); }
+    public void Dispose() { if (link != null) { Marshal.FinalReleaseComObject(link); link = null; } }
+}
+"@
+'''
+
 SHORTCUT_SCRIPT = r'''
 $RequestPath = $env:WWISE_SHORTCUT_REQUEST
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 $request = Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$shortcutShell = New-Object -ComObject WScript.Shell
 $updated = [System.Collections.Generic.List[string]]::new()
 $errors = [System.Collections.Generic.List[string]]::new()
 foreach ($root in $request.roots) {
     if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
     $files = Get-ChildItem -LiteralPath $root -File -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue
     foreach ($file in $files) {
+        $shortcut = $null
         try {
-            $shortcut = $shortcutShell.CreateShortcut($file.FullName)
+            $shortcut = [WwiseShortcutFile]::new($file.FullName)
             if (-not [string]::Equals($shortcut.TargetPath, $request.old, [StringComparison]::OrdinalIgnoreCase)) { continue }
             $shortcut.TargetPath = $request.new
             $shortcut.WorkingDirectory = [IO.Path]::GetDirectoryName($request.new)
@@ -87,6 +156,7 @@ foreach ($root in $request.roots) {
             $shortcut.Save()
             $updated.Add($file.FullName)
         } catch { $errors.Add($file.FullName + ': ' + $_.Exception.Message) }
+        finally { if ($null -ne $shortcut) { $shortcut.Dispose() } }
     }
 }
 @{updated=@($updated); errors=@($errors)} | ConvertTo-Json -Compress
@@ -108,7 +178,7 @@ def repair_shortcuts(old, new, roots=None):
             write_json(request, {'old': str(old), 'new': str(new), 'roots': [str(Path(root).resolve()) for root in roots]})
             environment = os.environ.copy()
             environment['WWISE_SHORTCUT_REQUEST'] = str(request)
-            command = base64.b64encode(SHORTCUT_SCRIPT.encode('utf-16-le')).decode('ascii')
+            command = base64.b64encode((SHORTCUT_API + SHORTCUT_SCRIPT).encode('utf-16-le')).decode('ascii')
             result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', command], env=environment,
                 capture_output=True, encoding='utf-8', errors='replace', timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
             if result.returncode:

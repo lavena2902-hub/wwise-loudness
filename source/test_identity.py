@@ -158,32 +158,34 @@ class IdentityTests(unittest.TestCase):
 $RequestPath=$env:WWISE_SHORTCUT_REQUEST
 $Read=$env:WWISE_SHORTCUT_READ -eq '1'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$ErrorActionPreference='Stop'
 $request=Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$shell=New-Object -ComObject WScript.Shell
 if (-not $Read) {
     foreach ($name in @('匹配','其他','新版')) {
-        $link=$shell.CreateShortcut((Join-Path $request.folder ($name+'.lnk')))
+        $link=[WwiseShortcutFile]::new((Join-Path $request.folder ($name+'.lnk')))
         $link.TargetPath=if($name -eq '匹配'){$request.old}elseif($name -eq '新版'){$request.new}else{'C:\Windows\notepad.exe'}
         $link.Arguments='--preserve argument'
         $link.Save()
+        $link.Dispose()
     }
 } else {
     $result=@{}
     foreach($file in Get-ChildItem -LiteralPath $request.folder -Filter '*.lnk') {
-        $link=$shell.CreateShortcut($file.FullName)
+        $link=[WwiseShortcutFile]::new($file.FullName)
         $result[$file.BaseName]=@{target=$link.TargetPath;args=$link.Arguments}
+        $link.Dispose()
     }
     $result | ConvertTo-Json -Compress
 }
 ''', encoding='utf-8-sig')
-        command=['powershell.exe','-NoProfile','-NonInteractive','-EncodedCommand',base64.b64encode(script.read_text(encoding='utf-8-sig').encode('utf-16-le')).decode('ascii')]
+        command=['powershell.exe','-NoProfile','-NonInteractive','-EncodedCommand',base64.b64encode((identity.SHORTCUT_API + script.read_text(encoding='utf-8-sig')).encode('utf-16-le')).decode('ascii')]
         environment = {**os.environ, 'WWISE_SHORTCUT_REQUEST': str(request)}
         created = subprocess.run(command, env=environment, capture_output=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
         self.assertEqual(created.returncode, 0, created.stderr)
         result=identity.repair_shortcuts(old,new,roots=[folder])
         self.assertEqual(result['errors'], [])
         self.assertEqual(len(result['updated']), 1)
-        read=subprocess.run(command, env={**environment, 'WWISE_SHORTCUT_READ': '1'}, check=True,capture_output=True,encoding='utf-8',creationflags=subprocess.CREATE_NO_WINDOW)
+        read=subprocess.run(command, env={**environment, 'WWISE_SHORTCUT_READ': '1'}, check=True,capture_output=True,encoding='utf-8',errors='replace',creationflags=subprocess.CREATE_NO_WINDOW)
         links=json.loads(read.stdout)
         self.assertEqual(links['匹配']['target'],str(new))
         self.assertEqual(links['匹配']['args'],'--preserve argument')
