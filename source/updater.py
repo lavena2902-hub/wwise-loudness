@@ -28,7 +28,9 @@ ALLOWED_HOSTS = {'api.github.com', 'github.com', 'release-assets.githubuserconte
 
 
 class UpdateError(Exception):
-    pass
+    def __init__(self, message, code='UPDATE_FAILED'):
+        super().__init__(message)
+        self.code = code
 
 
 def version_tuple(value):
@@ -286,6 +288,12 @@ def start_installer(stage, target, release):
         raise UpdateError('请使用打包后的 EXE 执行自动安装。')
     return launch_helper(stage, target, {'target': str(Path(target).resolve()),
         'version': release['version'], 'parent_pid': os.getpid(), 'application': APP_ID})
+
+
+def preflight_installation(target):
+    """Check ownership and target write access before downloading any package."""
+    from identity import check_installation_directory
+    return check_installation_directory(target, check_write=True)
 
 
 def start_name_migration():

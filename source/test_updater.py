@@ -1,6 +1,7 @@
 """Security, integrity, recovery and client-state tests; no live Wwise or GitHub writes."""
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import tempfile
@@ -173,6 +174,7 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(data['notes'], '测试说明')
         u.extract_package(package, self.root / 'unpacked', '1.0.1')
 
+    @unittest.skipUnless(os.environ.get('WWISE_UI_LAYOUT_TESTS') == '1', 'UI checks run on isolated CI only')
     def test_update_window_keeps_actions_visible_at_all_sizes(self):
         import tkinter as tk
         import app
@@ -214,6 +216,7 @@ class UpdaterTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    @unittest.skipUnless(os.environ.get('WWISE_UI_LAYOUT_TESTS') == '1', 'UI checks run on isolated CI only')
     def test_gui_update_states_preserve_wwise_preview(self):
         import tkinter as tk
         from types import SimpleNamespace

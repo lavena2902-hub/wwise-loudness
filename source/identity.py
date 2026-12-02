@@ -18,13 +18,48 @@ def installed_executable(target):
     return found[0]
 
 
-def check_legacy_installation(target, version):
+def check_installation_directory(target, check_write=False):
+    """Verify the app-owned files without rejecting drive roots or user homes."""
     target = Path(target).resolve()
     executable = installed_executable(target)
+    runtime = target / '_internal'
     manifest_path = target / PACKAGE_MANIFEST
-    if (target == target.parent or target == Path.home().resolve() or
-            executable.name != LEGACY_EXE_NAME or manifest_path.is_symlink() or
-            (target / '_internal').is_symlink()):
+    if (runtime.is_symlink() or getattr(runtime, 'is_junction', lambda: False)()):
+        raise UpdateError('程序运行库目录 _internal 是链接目录。请在普通文件夹内解压完整程序包后更新。',
+                          code='INSTALL_RUNTIME_LINK')
+    if not runtime.is_dir() or manifest_path.is_symlink() or not manifest_path.is_file():
+        raise UpdateError('程序目录缺少完整安装清单或运行库。请重新解压完整程序包，保留原有记录。',
+                          code='INSTALL_INCOMPLETE')
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        files = manifest.get('files', {})
+        executable_hashes = [files.get(name) for name in (EXE_NAME, LEGACY_EXE_NAME)] if isinstance(files, dict) else []
+        valid = (manifest.get('application') == APP_ID and manifest.get('schema') == 1 and
+                 any(name.startswith('_internal/') for name in files) and
+                 file_hash(executable) in executable_hashes)
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise UpdateError('无法读取程序安装清单。请重新解压完整程序包，保留原有记录。',
+                          code='INSTALL_MANIFEST_INVALID') from exc
+    if not valid:
+        raise UpdateError('程序文件与安装清单不匹配。请重新解压完整程序包，保留原有记录。',
+                          code='INSTALL_MANIFEST_INVALID')
+    if check_write:
+        try:
+            with tempfile.TemporaryFile(dir=target, prefix='.wwise-write-check-') as probe:
+                probe.write(b'write-check')
+                probe.flush()
+        except OSError as exc:
+            raise UpdateError('程序目录没有写入权限，尚未下载更新。请关闭程序，以管理员身份运行后更新，'
+                              '或将完整程序包放到可写的文件夹。\n目录：' + str(target),
+                              code='INSTALL_WRITE_DENIED') from exc
+    return executable
+
+
+def check_legacy_installation(target, version):
+    target = Path(target).resolve()
+    executable = check_installation_directory(target)
+    manifest_path = target / PACKAGE_MANIFEST
+    if executable.name != LEGACY_EXE_NAME:
         raise UpdateError('程序改名的安装目录无效。')
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     files = manifest.get('files', {})

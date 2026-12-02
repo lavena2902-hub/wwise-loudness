@@ -70,10 +70,20 @@ def main():
     helper_args = [py, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed',
         '--name', 'update-helper', '--distpath', str(helper_output / 'dist'),
         '--workpath', str(helper_output / 'build'), '--specpath', str(helper_output),
+        '--add-data', str(config) + os.pathsep + '.',
         os.path.join(HERE, 'update_helper.py')]
     helper_result = subprocess.call(helper_args, cwd=HERE, env=env)
     if helper_result:
         return helper_result
+
+    repair_output = Path(output) / 'repair'
+    repair_result = subprocess.call([py, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--console',
+        '--name', 'Wwise更新修复工具', '--icon', os.path.join(HERE, 'assets', 'app.ico'),
+        '--distpath', str(repair_output / 'dist'), '--workpath', str(repair_output / 'build'),
+        '--specpath', str(repair_output), '--add-data', str(config) + os.pathsep + '.',
+        os.path.join(HERE, 'repair_update.py')], cwd=HERE, env=env)
+    if repair_result:
+        return repair_result
 
     args = [
         py, '-m', 'PyInstaller',

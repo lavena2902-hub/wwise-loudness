@@ -1086,6 +1086,11 @@ class App:
         if self.working or not self.available_release or not getattr(sys, 'frozen', False):
             return
         release = self.available_release
+        try:
+            updater.preflight_installation(BASE)
+        except updater.UpdateError as exc:
+            self.update_status_var.set(str(exc))
+            return
         if not messagebox.askyesno('安装更新', '将下载 v%s，校验完成后关闭本工具、安装并重新启动。\n\n'
                 '请先保存 Wwise 工程。撤回快照与写入历史会保留。\n确认更新？' % release['version'], parent=self.update_window):
             return

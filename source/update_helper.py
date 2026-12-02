@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
-import uuid
+import traceback
 
-from updater import APP_ID, EXE_NAME, LEGACY_EXE_NAME, PACKAGE_MANIFEST, UpdateError, validate_payload, write_json
-from identity import installed_executable, check_legacy_installation, rename_installation, repair_shortcuts
+from updater import APP_ID, EXE_NAME, LEGACY_EXE_NAME, PACKAGE_MANIFEST, UpdateError, validate_payload, write_json, build_info
+from identity import installed_executable, check_installation_directory, check_legacy_installation, rename_installation, repair_shortcuts
 
 
 def wait_for_parent(pid, cancel, timeout=90):
@@ -39,18 +40,29 @@ def wait_for_parent(pid, cancel, timeout=90):
         kernel.CloseHandle(handle)
 
 
+def create_transaction_directory(target):
+    # Work on the same volume as the app. If its parent is protected, use a
+    # unique app-local work folder; never move, delete or enumerate target itself.
+    workspace = target.parent if target != target.parent else target
+    try:
+        transaction = Path(tempfile.mkdtemp(prefix='.wwise-update-', dir=workspace)).resolve()
+    except PermissionError:
+        workspace = target
+        transaction = Path(tempfile.mkdtemp(prefix='.wwise-update-', dir=workspace)).resolve()
+    assert transaction.parent == workspace.resolve()
+    return transaction, workspace
+
+
 def install_transaction(payload, target, version, health_check):
     payload, target = Path(payload).resolve(), Path(target).resolve()
-    current_exe = installed_executable(target)
-    if (target == target.parent or target == Path.home().resolve() or
-            payload.is_relative_to(target) or target.is_relative_to(payload) or
-            (target / '_internal').is_symlink()):
-        raise UpdateError('安装目录无效，更新已停止。')
+    current_exe = check_installation_directory(target, check_write=True)
+    if (payload == target or target.is_relative_to(payload) or
+            payload.is_relative_to(target / '_internal')):
+        raise UpdateError('更新缓存与程序运行库目录重叠。请使用更新修复工具重新下载更新。',
+                          code='INSTALL_PATH_OVERLAP')
     validate_payload(payload, version)
-    token = uuid.uuid4().hex
-    candidate = target.parent / ('.x3-update-' + token)
-    backup = target.parent / ('.x3-backup-' + token)
-    assert candidate.resolve().parent == target.parent and backup.resolve().parent == target.parent
+    transaction, workspace = create_transaction_directory(target)
+    candidate, backup = transaction / 'payload', transaction / 'backup'
     components = ['_internal', PACKAGE_MANIFEST]
     if (payload / '使用说明.md').is_file():
         components.append('使用说明.md')
@@ -89,8 +101,9 @@ def install_transaction(payload, target, version, health_check):
             raise UpdateError('更新失败，部分文件未能恢复。备份目录：%s；%s' % (backup, '；'.join(recovery_errors))) from exc
         raise UpdateError('更新未完成，已恢复旧版。请关闭同目录的其他程序窗口，并检查磁盘空间与目录写入权限。\n%s' % exc) from exc
     finally:
-        # Delete only our explicitly checked staging sibling. Keep the backup recoverable.
-        if candidate.exists():
+        # Only the uniquely created payload may be deleted. The app and backup stay.
+        if (candidate.exists() and not candidate.is_symlink() and
+                candidate.resolve().parent == transaction and transaction.parent == workspace.resolve()):
             shutil.rmtree(candidate, ignore_errors=True)
     shortcut_result = repair_shortcuts(current_exe, target / EXE_NAME)
     if shortcut_result['updated'] or shortcut_result['errors']:
@@ -100,7 +113,12 @@ def install_transaction(payload, target, version, health_check):
 
 def verify_startup(executable, version, stage):
     receipt = stage / 'health.json'
-    process = subprocess.Popen([str(executable), '--update-health-check', str(receipt)], cwd=executable.parent)
+    receipt.unlink(missing_ok=True)
+    environment = os.environ.copy()
+    for name in ('TCL_LIBRARY', 'TK_LIBRARY', 'TCL_LIBRARY_ORIG', 'TK_LIBRARY_ORIG'):
+        environment.pop(name, None)
+    process = subprocess.Popen([str(executable), '--update-health-check', str(receipt)], cwd=executable.parent,
+                               env=environment, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     try:
         code = process.wait(timeout=45)
     except subprocess.TimeoutExpired:
@@ -111,8 +129,17 @@ def verify_startup(executable, version, stage):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         process.wait(timeout=10)
         raise UpdateError('新版启动检查超时。')
-    if code or not receipt.is_file() or json.loads(receipt.read_text(encoding='utf-8')).get('version') != version:
+    if code or not receipt.is_file() or json.loads(receipt.read_text(encoding='utf-8')) != {'version': version, 'ok': True}:
         raise UpdateError('新版启动检查失败。')
+
+
+def failure_result(exc, target, stage, request=None):
+    request = request or {}
+    return {'status': 'failed', 'error': str(exc), 'error_code': getattr(exc, 'code', 'UPDATE_FAILED'),
+            'target': str(target) if target is not None else None, 'stage': str(stage),
+            'payload': str(Path(stage) / 'payload'), 'requested_version': request.get('version'),
+            'mode': request.get('mode', 'install'), 'installer_version': build_info()['version'],
+            'exception_type': type(exc).__name__, 'traceback': traceback.format_exc()}
 
 
 def main():
@@ -122,6 +149,7 @@ def main():
     request_path = Path(options.request).resolve()
     stage = request_path.parent
     target = None
+    request = {}
     try:
         request = json.loads(request_path.read_text(encoding='utf-8'))
         if request.get('application') != APP_ID:
@@ -152,7 +180,7 @@ def main():
             shutil.rmtree(staged_payload)
         subprocess.Popen([str(target / EXE_NAME)], cwd=target)
     except Exception as exc:
-        write_json(stage / 'result.json', {'status': 'failed', 'error': str(exc)})
+        write_json(stage / 'result.json', failure_result(exc, target, stage, request))
         ctypes.windll.user32.MessageBoxW(0, str(exc) + '\n\n更新日志：' + str(stage / 'result.json'), 'Wwise 更新', 16)
         if target and (stage / 'ready.json').exists() and not (stage / 'cancel').exists():
             try:
