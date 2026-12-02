@@ -26,7 +26,11 @@ jobs:
       - name: Install build dependencies
         run: python -m pip install -r source/requirements-build.txt
       - name: Verify updater integrity and recovery
+        env:
+          WWISE_UI_LAYOUT_TESTS: '1'
         run: python source/test_updater.py
+      - name: Verify update locations and repair tool
+        run: python source/test_update_recovery.py
       - name: Verify legacy update and name migration
         run: python source/test_identity.py
       - name: Verify feedback transport and states
@@ -62,4 +66,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$env:X3_RELEASE_VERSION" --target "$env:GITHUB_SHA" --draft --title "Wwise 响度与增益管理器 v$env:X3_RELEASE_VERSION" --generate-notes --repo "$env:GITHUB_REPOSITORY" release-assets/*.zip release-assets/update.json
+          gh release create "v$env:X3_RELEASE_VERSION" --target "$env:GITHUB_SHA" --draft --title "Wwise 响度与增益管理器 v$env:X3_RELEASE_VERSION" --generate-notes --repo "$env:GITHUB_REPOSITORY" release-assets/*.zip release-assets/update.json "package/repair/dist/Wwise更新修复工具.exe"
