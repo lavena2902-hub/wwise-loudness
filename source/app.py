@@ -654,6 +654,7 @@ class App:
             cb.grid_configure(row=i // columns, column=i % columns)
         self._lang_note.grid_configure(row=(len(self._lang_buttons) + columns - 1) // columns,
                                        columnspan=columns)
+        self._lang_note.configure(wraplength=width)
 
     def _scroll_settings(self, event):
         widget = event.widget
@@ -1322,16 +1323,14 @@ class App:
             var.trace_add('write', self._settings_changed)
 
     def _render_langs(self, langs):
+        self._ui_inputs = [w for w in self._ui_inputs if w not in self._lang_buttons]
         for w in self.frm_langs.winfo_children():
             w.destroy()
         self.lang_vars = {}
         self._lang_buttons = []
-        if not langs and self.mode_var.get() == 'object':
-            self.language_group.pack_forget()
-        else:
-            self.language_group.pack(fill='x', before=self.target_separator)
+        self.language_group.pack(fill='x', before=self.target_separator)
         if not langs:
-            ttk.Label(self.frm_langs, text='共用增益模式不区分语言' if self.mode_var.get() == 'object' else '没有可用的语言源',
+            ttk.Label(self.frm_langs, text='未找到语言源，请检查选区中的音频文件。',
                       style='Hint.TLabel').pack(anchor='w')
             return
         for i, (lg, cnt) in enumerate(langs):
@@ -1342,7 +1341,9 @@ class App:
             self._lang_buttons.append(cb)
             self._ui_inputs.append(cb)
             var.trace_add('write', self._settings_changed)
-        self._lang_note = ttk.Label(self.frm_langs, text='全不勾选时，同样处理全部语言。', style='Hint.TLabel')
+        self._lang_note = ttk.Label(self.frm_langs,
+            text='按勾选语言计算路由后 Output。\nMake-Up Gain 会影响同一对象的全部语言。\n全不勾选时处理全部语言。',
+            style='Hint.TLabel', wraplength=290)
         self._lang_note.grid(row=len(langs), column=0, sticky='w', pady=(6, 0))
         self._layout_languages(max(240, self.settings_canvas.winfo_width() - 24))
 
@@ -1497,8 +1498,10 @@ class App:
                     self.pipe.collect_routing()
                     from collections import Counter
                     bus_cnt = Counter(r['bus_name'] for r in self.pipe.rows)
+                    lang_cnt = self.pipe.available_languages()
                     self.q.put(('selection', len(self.pipe.rows),
-                                list(bus_cnt.most_common()), [], 0, mode))
+                                list(bus_cnt.most_common()), lang_cnt,
+                                sum(cnt for _, cnt in lang_cnt), mode))
                     self.log('读取完成：%d 个 Sound / Music Track，%d 个 Bus'
                              % (len(self.pipe.rows), len(bus_cnt)))
             except Exception as exc:
@@ -1533,7 +1536,7 @@ class App:
                 self.pipe.music_write_level = music_level
                 if mode == 'perlang':
                     self.pipe.collect_medias(languages=languages)
-                self.pipe.measure(pad_short=pad, metric=metric)
+                self.pipe.measure(pad_short=pad, metric=metric, languages=languages)
                 self.pipe.make_plan(targets, peak_guard=guard, reduce_only=reduce_only)
 
                 from collections import defaultdict

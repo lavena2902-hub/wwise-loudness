@@ -185,6 +185,7 @@ class Pipeline:
         self._selected_objects = []
         self.routing_skipped = []
         self.loudness_metric = 'momentary'
+        self.measurement_languages = None
         self.reduce_only = False
         self.unchanged = []
         self._selected_media = None
@@ -488,6 +489,7 @@ class Pipeline:
             if pid and pid in info and fp and o.get('type') == 'AudioFileSource':
                 src_map.setdefault(pid, []).append({
                     'media_id': o['id'], 'wav_path': fp,
+                    'lang': lang_from_path(fp) or '未识别语言',
                     'source_gain': o.get('VolumeOffset', 0) or 0})
         for sources in src_map.values():
             sources.sort(key=lambda s: s['media_id'])
@@ -574,6 +576,23 @@ class Pipeline:
             })
         self.rows = rows
         return rows
+
+    def available_languages(self):
+        """Count source languages without discarding the full write-validation scope."""
+        from collections import Counter
+        sources = {s.get('media_id', row['id']): s for row in self.rows
+                   for s in row.get('sources', [row])}
+        return Counter(self._source_language(s) for s in sources.values()).most_common()
+
+    @staticmethod
+    def _source_language(source):
+        return source.get('lang') or lang_from_path(source.get('wav_path')) or '未识别语言'
+
+    def _measurement_sources(self, row):
+        sources = row.get('sources', [row])
+        if self.measurement_languages is None:
+            return sources
+        return [s for s in sources if self._source_language(s) in self.measurement_languages]
 
     # ---------------- media 采集（per-language） ----------------
 
@@ -785,11 +804,12 @@ class Pipeline:
             res['error'] = str(exc)
         return res
 
-    def measure(self, pad_short=False, pad_to=1.5, metric='momentary'):
-        """测量全部源文件。对象级用 rows，per-language 用 medias。"""
+    def measure(self, pad_short=False, pad_to=1.5, metric='momentary', languages=None):
+        """Measure selected languages, retaining every source for pre-write validation."""
         if metric not in LOUDNESS_METRICS:
             raise WaapiError('不支持的响度标准：' + str(metric))
         self.loudness_metric = metric
+        self.measurement_languages = tuple(sorted(set(languages))) if languages else None
         source = self.medias if self.mode == 'perlang' else self.rows
         if not source:
             raise WaapiError('请先读取选区与路由')
@@ -797,7 +817,9 @@ class Pipeline:
             self.log('警告：未找到内置 ffmpeg，将尝试 PATH 中的 ffmpeg')
         if self.mode == 'object':
             source = [dict(s, name=row['name']) for row in self.rows
-                      for s in row.get('sources', [row])]
+                      for s in self._measurement_sources(row)]
+            self.log('处理语言：%s' % ('、'.join(self.measurement_languages)
+                                      if self.measurement_languages else '全部语言（含 SFX）'))
 
         jobs, missing = [], []
         for row in source:
@@ -841,16 +863,21 @@ class Pipeline:
         if self.mode == 'object':
             object_out, object_peaks, object_meta = {}, {}, {}
             for row in self.rows:
-                sources = row.get('sources', [row])
+                sources = self._measurement_sources(row)
+                row.update(measurement_languages=self.measurement_languages,
+                           measured_source_count=len(sources),
+                           language_excluded=bool(row.get('sources', [row])) and not sources)
+                row.pop('representative_source_id', None)
+                row.pop('lang', None)
                 valid = [s for s in sources if out.get(s.get('media_id', s.get('id'))) is not None]
-                # A shared gain affects every source; a missing source prevents reliable planning.
+                # Every source in the requested languages must be measurable.
                 if len(valid) != len(sources) or not valid:
                     object_out[row['id']] = None
                     continue
                 chosen = max(valid, key=lambda s: out[s.get('media_id', s.get('id'))] + s.get('source_gain', 0))
                 key = chosen.get('media_id', chosen.get('id'))
                 row.update(wav_path=chosen['wav_path'], source_gain=chosen.get('source_gain', 0),
-                           representative_source_id=key)
+                           representative_source_id=key, lang=self._source_language(chosen))
                 object_out[row['id']] = out[key]
                 effective_peaks = [peaks[s.get('media_id', s.get('id'))] + s.get('source_gain', 0)
                                    for s in valid if peaks.get(s.get('media_id', s.get('id'))) is not None]
@@ -904,7 +931,8 @@ class Pipeline:
                 skipped.append((row['name'], "Bus '%s' 未定义目标" % row['bus_name']))
                 continue
             if src_m is None:
-                skipped.append((row['name'], '无法测量（静音/过短/缺文件）'))
+                skipped.append((row['name'], '没有所选语言的音频源' if row.get('language_excluded')
+                                else '无法测量（静音/过短/缺文件）'))
                 continue
             fixed = (row.get('source_gain', 0) + row['volume']
                      + row['parent_chain_gain'] + row['bus_gain'])
@@ -958,6 +986,8 @@ class Pipeline:
         for oid, members in groups.items():
             routes, error = [], None
             for row in members:
+                if row.get('language_excluded'):
+                    continue
                 src = self.loudness.get(row['id'])
                 target = targets.get(row['bus_name'])
                 if src is None or target is None:
@@ -972,6 +1002,9 @@ class Pipeline:
             if error:
                 skipped.append((owner['write_name'], error))
                 continue
+            if not routes:
+                skipped.append((owner['write_name'], '没有所选语言的音频源'))
+                continue
             controlling = min(routes, key=lambda r: r['delta'])
             row = controlling['row']
             old = owner['write_makeup_gain']
@@ -979,9 +1012,10 @@ class Pipeline:
             view = dict(row, id=oid, name=owner['write_name'], type=owner['write_type'],
                         makeup_gain=old, fixed_chain=round(fixed, 3),
                         music_write_level=self.music_write_level,
-                        scope_snapshot=self._scope_snapshot(members), member_count=len(members))
+                         scope_snapshot=self._scope_snapshot(members), member_count=len(members),
+                         measured_member_count=len(routes))
             if self.reduce_only and controlling['delta'] >= -1e-6:
-                why = '保持不变：全部 %d 个音频对象的 Output 均未超标' % len(members)
+                why = '保持不变：所选语言的 %d 个音频对象 Output 均未超标' % len(routes)
                 skipped.append((view['name'], self._keep(view, controlling['src'],
                                controlling['current'], controlling['target'], why)))
                 continue
@@ -1007,12 +1041,14 @@ class Pipeline:
                                controlling['current'], controlling['target'], why)))
                 continue
             outputs = [dict(id=r['row']['id'], name=r['row']['name'], bus_name=r['row']['bus_name'],
+                            lang=r['row'].get('lang'),
                             current_output_lufs=round(r['current'], 3), target=r['target'],
                             output_lufs=round(r['current']+new-old, 3)) for r in routes]
             plan.append({**view, **self._loudness_fields(controlling['src'], controlling['current'],
                          controlling['current']+new-old), 'target': controlling['target'],
                          'new_makeup_gain': new, 'member_outputs': outputs,
-                         'scope_note': '影响 %d 个音频对象，按各自 Bus 目标计算' % len(members),
+                          'scope_note': '按所选语言的 %d 个音频对象计算；共享增益影响全部 %d 个对象及语言'
+                                        % (len(routes), len(members)),
                          'note': '；'.join(dict.fromkeys(notes)) or None})
         self.plan, self.skipped, self.clipped = plan, skipped, []
         self.log('计划：%d 个 Make-Up Gain 写入目标，跳过 %d 个' % (len(plan), len(skipped)))
@@ -1121,6 +1157,8 @@ class Pipeline:
             raise WaapiError('没有可写入的计划')
 
         planned = list(self.plan)
+        if any(p.get('measurement_languages') != self.measurement_languages for p in planned):
+            raise WaapiError('处理语言已更改，请重新测量预览')
         if any(p.get('music_write_level', 'track') != self.music_write_level for p in planned):
             raise WaapiError('音乐写入层级已更改，请重新读取选区并测量')
         fresh_rows = self.collect_routing()
