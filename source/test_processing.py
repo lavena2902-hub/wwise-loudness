@@ -264,7 +264,7 @@ class ProcessingLayoutTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         with patch.object(app, 'BASE', temp.name):
             ui = app.App(root, check_updates=False)
-            ui.pipe = Mock(client=object(), has_undo=lambda: False)
+            ui.pipe = Mock(client=object(), has_undo=lambda: False, excluded_objects=[])
             ui._set_buttons_working(False)
             self.assertEqual(ui.processing_kind_var.get(), '')
             self.assertEqual(str(ui.btn_read['state']), 'disabled')
