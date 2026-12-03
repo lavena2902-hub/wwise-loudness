@@ -174,9 +174,14 @@ class LanguageTests(unittest.TestCase):
 
     def test_ui_read_and_measure_pass_language_filter(self):
         pipe = self.project.pipeline()
-        pipe.read_selection = lambda: pipe.sounds
+        def read_music():
+            pipe.sounds = [s for s in pipe.sounds if s['type'] == 'MusicTrack']
+            pipe.selection_processing_kind = 'music'
+            return pipe.sounds
+        pipe.read_selection = read_music
         value = lambda x: SimpleNamespace(get=lambda: x)
-        ui = SimpleNamespace(working=False, pipe=pipe, q=Queue(), log=lambda *_: None,
+        ui = SimpleNamespace(working=False, has_selection=True, pipe=pipe, q=Queue(), log=lambda *_: None,
+            processing_kind_var=value('music'),
             music_level_var=value('track'), pad_var=value(False), guard_var=value(False),
             metric_var=value('integrated'), reduce_var=value(True), lang_vars={
                 'zh-CN': value(True), 'en-US': value(False), 'SFX': value(False)},
@@ -190,7 +195,8 @@ class LanguageTests(unittest.TestCase):
             app.App.on_read(ui)
             item = ui.q.get_nowait()
             self.assertEqual(item[0], 'selection')
-            self.assertEqual(dict(item[3]), {'zh-CN': 1, 'en-US': 2, 'SFX': 1})
+            self.assertEqual(dict(item[3]), {'zh-CN': 1, 'en-US': 2})
+            ui.has_selection = True  # The UI marks it ready after receiving the selection result.
             app.App.on_measure(ui)
         self.assertEqual(pipe.measurement_languages, ('zh-CN',))
         self.assertEqual([r['id'] for r in pipe.plan], ['one'])
@@ -206,7 +212,8 @@ class LanguageLayoutTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
-        ui = app.App(root)
+        ui = app.App(root, check_updates=False)
+        ui.processing_kind_var.set('sound')
         ui.pipe = SimpleNamespace(client=object(), plan=[], unchanged=[], skipped=[],
                                  has_undo=lambda: False, undo_info=lambda: None)
         ui._handle_msg(('selection', 3, [('Voice', 3)], [], 0, 'object'))

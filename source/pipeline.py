@@ -182,6 +182,9 @@ class Pipeline:
         self.medias = []          # per-language 模式：media 行
         self.mode = 'object'       # Loudness writes only object MakeUpGain.
         self.music_write_level = 'track'
+        self.processing_kind = 'all'  # Compatibility for CLI callers; GUI chooses music/sound.
+        self.selection_processing_kind = None
+        self.excluded_objects = []
         self._selected_objects = []
         self.routing_skipped = []
         self.loudness_metric = 'momentary'
@@ -329,6 +332,10 @@ class Pipeline:
     # ---------------- 读取选区 ----------------
 
     def read_selection(self):
+        if self.processing_kind not in ('all', 'music', 'sound'):
+            raise WaapiError('请先选择处理类型：音乐或音效 / 人声')
+        self.selection_processing_kind = None
+        self.sounds, self.rows, self.plan, self.medias = [], [], [], []
         sel = self._call('ak.wwise.ui.getSelectedObjects')
         items = (sel or {}).get('return') or (sel or {}).get('objects') or []
         if not items:
@@ -366,15 +373,37 @@ class Pipeline:
             if s['id'] not in seen:
                 seen.add(s['id'])
                 uniq.append({'id': s['id'], 'name': s.get('name'), 'type': s.get('type')})
+        self.excluded_objects = []
+        if self.processing_kind != 'all':
+            wanted = 'MusicTrack' if self.processing_kind == 'music' else 'Sound'
+            self.excluded_objects = [s for s in uniq if s.get('type') != wanted]
+            uniq = [s for s in uniq if s.get('type') == wanted]
         self.sounds = uniq
         if not uniq:
+            if self.processing_kind != 'all':
+                label = '音乐（Music Track）' if self.processing_kind == 'music' else '音效 / 人声（Sound）'
+                raise WaapiError('当前选区没有可处理的%s。\n请更换 Wwise 选区，或切换处理类型后重新读取。' % label)
             raise WaapiError(
                 '选中的对象里没有找到 Sound 或 Music Track。\n\n'
                 '支持选中：Sound、Music Track、音频源、音乐容器、Work Unit、Event'
                 '（会沿 Action→Target 自动解析）。')
         self.log('共 %d 个音频对象（含 %d 个 Music Track）' %
                  (len(uniq), sum(s.get('type') == 'MusicTrack' for s in uniq)))
+        self.selection_processing_kind = self.processing_kind
+        if self.excluded_objects:
+            self.log('按处理类型排除 %d 个其他类型对象，不参与测量或响度写入。' % len(self.excluded_objects))
         return self.sounds
+
+    def _validate_processing_scope(self):
+        if self.processing_kind not in ('all', 'music', 'sound'):
+            raise WaapiError('请选择音乐或音效 / 人声处理类型')
+        if self.processing_kind == 'all':
+            return
+        if self.selection_processing_kind != self.processing_kind:
+            raise WaapiError('处理类型已更改，请重新读取选区并测量')
+        wanted = 'MusicTrack' if self.processing_kind == 'music' else 'Sound'
+        if not self.sounds or any(s.get('type') != wanted for s in self.sounds):
+            raise WaapiError('选区与当前处理类型不匹配，请重新读取选区')
 
     # ---------------- 路由采集（对象级） ----------------
 
@@ -446,6 +475,7 @@ class Pipeline:
         return list(audio.values()), owners, skipped
 
     def collect_routing(self):
+        self._validate_processing_scope()
         if not self.sounds:
             raise WaapiError('请先读取选区')
         audio, write_owners, self.routing_skipped = self._music_write_scope()
@@ -806,6 +836,7 @@ class Pipeline:
 
     def measure(self, pad_short=False, pad_to=1.5, metric='momentary', languages=None):
         """Measure selected languages, retaining every source for pre-write validation."""
+        self._validate_processing_scope()
         if metric not in LOUDNESS_METRICS:
             raise WaapiError('不支持的响度标准：' + str(metric))
         self.loudness_metric = metric
@@ -914,6 +945,7 @@ class Pipeline:
         return why
 
     def make_plan(self, targets, clamp=(-24.0, 24.0), peak_guard=True, reduce_only=False):
+        self._validate_processing_scope()
         if any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in targets.values()):
             raise WaapiError('目标响度必须是有限数字')
         self.reduce_only = bool(reduce_only)
@@ -921,7 +953,9 @@ class Pipeline:
         if self.mode == 'perlang':
             return self._make_plan_perlang(targets, clamp, peak_guard)
         if self.music_write_level != 'track':
-            return self._make_music_owner_plan(targets, clamp, peak_guard)
+            result = self._make_music_owner_plan(targets, clamp, peak_guard)
+            self._stamp_processing_scope()
+            return result
 
         plan, skipped, clipped = [], [], []
         for row in self.rows:
@@ -968,8 +1002,14 @@ class Pipeline:
                 'note': note,
             })
         self.plan, self.skipped, self.clipped = plan, skipped, clipped
+        self._stamp_processing_scope()
         self.log('计划：%d 条待写入，跳过 %d 条' % (len(plan), len(skipped)))
         return plan
+
+    def _stamp_processing_scope(self):
+        for row in self.plan:
+            row['processing_kind'] = self.processing_kind
+            row['reduce_only'] = self.reduce_only
 
     @staticmethod
     def _scope_snapshot(rows):
@@ -1151,12 +1191,16 @@ class Pipeline:
     # ---------------- 写入 ----------------
 
     def apply(self):
+        self._validate_processing_scope()
         if self.mode == 'perlang':
             raise WaapiError('响度调整只允许写入 Sound 或所选音乐层级的 Make-Up Gain；请重新读取选区并测量。')
         if not self.plan:
             raise WaapiError('没有可写入的计划')
 
         planned = list(self.plan)
+        if any(p.get('processing_kind', 'all') != self.processing_kind or
+               p.get('reduce_only', self.reduce_only) != self.reduce_only for p in planned):
+            raise WaapiError('处理类型或增益规则已更改，请重新读取选区并测量')
         if any(p.get('measurement_languages') != self.measurement_languages for p in planned):
             raise WaapiError('处理语言已更改，请重新测量预览')
         if any(p.get('music_write_level', 'track') != self.music_write_level for p in planned):
@@ -1460,6 +1504,7 @@ class Pipeline:
     def save_report(self, path):
         data = {
             'mode': self.mode,
+            'processing_kind': self.processing_kind,
             'music_write_level': self.music_write_level,
             'metric': self.loudness_metric,
             'reduce_only': self.reduce_only,

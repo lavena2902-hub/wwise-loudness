@@ -55,6 +55,7 @@ import pipeline                                    # noqa: E402
 import event_report                                # noqa: E402
 import updater                                     # noqa: E402
 import feedback                                    # noqa: E402
+import processing                                  # noqa: E402
 from hover_menu import HoverMenuBar                  # noqa: E402
 from pipeline import Pipeline, WaapiError, find_ffmpeg   # noqa: E402
 
@@ -75,6 +76,9 @@ class App:
         self._active_metric = 'momentary'
         self._buses = []
         self._target_entries = {}
+        self.processing_profiles = processing.load_profiles(BASE)
+        self._active_processing_kind = ''
+        self._processing_switching = False
         self.working = False
         self.lang_vars = {}
         self.has_selection = False
@@ -225,6 +229,7 @@ class App:
         self.port_var = tk.StringVar(value='8080')
         self.workers_var = tk.StringVar(value='6')
         self.mode_var = tk.StringVar(value='object')
+        self.processing_kind_var = tk.StringVar(value='')
         self.music_level_var = tk.StringVar(value='track')
         self.pad_var = tk.BooleanVar(value=True)
         self.guard_var = tk.BooleanVar(value=True)
@@ -265,8 +270,20 @@ class App:
         self.settings_canvas.bind('<Configure>', self._settings_width)
         self.root.bind('<MouseWheel>', self._scroll_settings, add='+')
 
-        ttk.Label(left, text='选区与语言', style='Section.TLabel').pack(anchor='w')
-        level_row = ttk.Frame(left)
+        ttk.Label(left, text='处理类型', style='Section.TLabel').pack(anchor='w')
+        kind_row = ttk.Frame(left)
+        kind_row.pack(fill='x', pady=(8, 0))
+        for value, label in processing.KINDS.items():
+            radio = ttk.Radiobutton(kind_row, text=label, value=value,
+                                    variable=self.processing_kind_var)
+            radio.pack(side='left', padx=(0, 16))
+            self._ui_inputs.append(radio)
+        self.processing_hint = ttk.Label(left, text='先选择处理类型，展开对应选项。',
+                                         style='Hint.TLabel', wraplength=290)
+        self.processing_hint.pack(fill='x', pady=(6, 0))
+        self.processing_options = ttk.Frame(left)
+        self.music_options = ttk.Frame(self.processing_options)
+        level_row = ttk.Frame(self.music_options)
         level_row.pack(fill='x', pady=(10, 0))
         ttk.Label(level_row, text='音乐写入层级').pack(side='left', padx=(0, 8))
         self.music_level_choice = tk.StringVar(value=pipeline.MUSIC_WRITE_LEVELS['track'])
@@ -275,9 +292,23 @@ class App:
         self.music_level_combo.pack(side='right', fill='x', expand=True)
         self.music_level_combo.bind('<<ComboboxSelected>>', self._choose_music_level)
         self._ui_inputs.append(self.music_level_combo)
-        self.music_level_hint = ttk.Label(left, text='只写所选层级的 Make-Up Gain。\nMusic Container 包含 Playlist / Switch；Sound 仍调整自身。',
+        self.music_level_hint = ttk.Label(self.music_options, text='只写所选层级的 Make-Up Gain。',
                                           style='Hint.TLabel', wraplength=290)
         self.music_level_hint.pack(anchor='w', fill='x', pady=(6, 10))
+        self.rule_options = ttk.Frame(self.processing_options)
+        self.rule_options.pack(fill='x', pady=(8, 0))
+        ttk.Label(self.rule_options, text='增益规则', style='Section.TLabel').pack(anchor='w')
+        self.reduce_chk = ttk.Radiobutton(self.rule_options, text='仅降低超标项',
+                                          value=True, variable=self.reduce_var)
+        self.reduce_chk.pack(anchor='w', pady=(6, 0))
+        self.normalize_radio = ttk.Radiobutton(self.rule_options, text='升降到目标响度',
+                                               value=False, variable=self.reduce_var)
+        self.normalize_radio.pack(anchor='w', pady=(4, 0))
+        self.reduce_hint = ttk.Label(self.rule_options, style='Hint.TLabel', wraplength=290)
+        self.reduce_hint.pack(fill='x', pady=(4, 0))
+        self._ui_inputs.extend([self.reduce_chk, self.normalize_radio])
+        ttk.Separator(left).pack(fill='x', pady=16)
+        ttk.Label(left, text='选区与语言', style='Section.TLabel').pack(anchor='w', pady=(0, 8))
         self.btn_read = ttk.Button(left, text='读取 Wwise 选区', command=self.on_read, state='disabled')
         self.btn_read.pack(fill='x')
         self.lbl_sel = ttk.Label(left, text='尚未读取选区', wraplength=290, style='Hint.TLabel')
@@ -310,12 +341,6 @@ class App:
         self.frm_targets = ttk.Frame(left)
         self.frm_targets.pack(fill='x')
         ttk.Label(self.frm_targets, text='读取选区后显示 Bus 与目标输入', style='Hint.TLabel', wraplength=290).pack(anchor='w', pady=8)
-        self.reduce_chk = ttk.Checkbutton(left, text='仅降低超标项', variable=self.reduce_var)
-        self.reduce_chk.pack(anchor='w', pady=(6, 0))
-        self.reduce_hint = ttk.Label(left, text='按当前 Output 判断，未超标保持原增益。',
-                  style='Hint.TLabel', wraplength=290)
-        self.reduce_hint.pack(anchor='w', fill='x', pady=(2, 0))
-        self._ui_inputs.append(self.reduce_chk)
         ttk.Separator(left).pack(fill='x', pady=16)
         self.btn_options = ttk.Button(left, text='展开测量选项', style='Quiet.TButton', command=self._toggle_options)
         self.btn_options.pack(anchor='w')
@@ -372,7 +397,7 @@ class App:
         self.preview_empty = ttk.Frame(tableframe, style='Panel.TFrame', padding=12)
         ttk.Label(self.preview_empty, text='从 Wwise 选区开始', style='PanelTitle.TLabel').pack()
         self.empty_copy = ttk.Label(self.preview_empty,
-            text='连接 Wwise → 读取选区 → 测量并预览\n结果会显示在这里，测量不会写入工程。',
+            text='选择音乐或音效 / 人声 → 读取选区 → 测量并预览\n结果会显示在这里，测量不会写入工程。',
             style='PanelHint.TLabel', justify='center')
         self.empty_copy.pack(pady=(10, 0))
         self.preview_empty.place(relx=.5, rely=.46, anchor='center')
@@ -384,14 +409,17 @@ class App:
         ops = ttk.Frame(loud_page, padding=(4, 14, 4, 14))
         ops.grid(row=1, column=0, sticky='ew')
         ops.columnconfigure(0, weight=1)
+        self.processing_summary_var = tk.StringVar(value='请选择处理类型')
+        ttk.Label(ops, textvariable=self.processing_summary_var).grid(
+            row=0, column=0, sticky='w', padx=(0, 16), pady=(0, 4))
         self.step_var = tk.StringVar(value='先连接 Wwise，再读取选区。')
         step_label = ttk.Label(ops, textvariable=self.step_var, style='Hint.TLabel', wraplength=580)
-        step_label.grid(row=0, column=0, sticky='w', padx=(0, 16))
+        step_label.grid(row=1, column=0, sticky='w', padx=(0, 16))
         step_label.bind('<Configure>', lambda e: step_label.configure(wraplength=max(200, e.width)))
         self.btn_measure = ttk.Button(ops, text='测量并预览', style='Primary.TButton', command=self.on_measure, state='disabled')
-        self.btn_measure.grid(row=0, column=1, padx=(0, 8))
+        self.btn_measure.grid(row=0, rowspan=2, column=1, padx=(0, 8))
         self.btn_apply = ttk.Button(ops, text='应用到 Wwise', command=self.on_apply, state='disabled')
-        self.btn_apply.grid(row=0, column=2)
+        self.btn_apply.grid(row=0, rowspan=2, column=2)
 
         ttk.Label(reset_page, text='选中对象增益归零', style='PageTitle.TLabel').pack(anchor='w')
         self._window_hint(reset_page, '直接读取 Wwise 当前选区，仅处理选中对象本身。', pady=(6, 24))
@@ -540,6 +568,7 @@ class App:
             var.trace_add('write', self._settings_changed)
         self.metric_var.trace_add('write', lambda *args: self._on_metric_change())
         self.music_level_var.trace_add('write', lambda *args: self._on_music_level_change())
+        self.processing_kind_var.trace_add('write', lambda *args: self._on_processing_kind_change())
         self._set_buttons_working(False)
 
     def _choose_music_level(self, _event=None):
@@ -638,7 +667,7 @@ class App:
         self.lbl_sel.configure(wraplength=width)
         if hasattr(self, 'metric_hint'):
             self.metric_hint.configure(wraplength=width)
-        for name in ('music_level_hint', 'mode_summary', 'reduce_hint'):
+        for name in ('music_level_hint', 'mode_summary', 'reduce_hint', 'processing_hint'):
             getattr(self, name).configure(wraplength=width)
         for label in self._target_labels:
             if label.winfo_exists():
@@ -675,6 +704,10 @@ class App:
             self.preview_detail.xview_moveto(0)
 
     def _settings_changed(self, *args):
+        if self._processing_switching:
+            return
+        self._save_processing_profile()
+        self._refresh_processing_copy()
         self._invalidate_preview('设置已更改，请重新测量后应用。')
 
     def _invalidate_preview(self, reason):
@@ -743,28 +776,105 @@ class App:
     def _on_mode_change(self):
         """Keep the user-authorized write target fixed to object Make-Up Gain."""
         self.mode_var.set('object')
+        self._refresh_processing_copy()
+        if self.has_selection:
+            self.has_selection = False
+            self.lbl_sel.configure(text='增益模式已更改，请重新读取选区')
+        self._invalidate_preview('增益模式已更改，请重新读取选区并测量。')
+
+    def _refresh_processing_copy(self):
+        kind = self.processing_kind_var.get()
         level = pipeline.MUSIC_WRITE_LEVELS[self.music_level_var.get()]
         scope_hint = {
             'track': 'Track 的 Make-Up Gain，影响全部音频源。',
             'segment': 'Segment 的 Make-Up Gain，全部 Track（含较安静轨道）一起变化。',
             'container': 'Playlist / Switch 的 Make-Up Gain，全部 Track（含较安静轨道）一起变化。',
         }[self.music_level_var.get()]
-        self.music_level_hint.configure(text=scope_hint + ' Sound 调整自身。')
+        self.music_level_hint.configure(text=scope_hint)
         self.music_level_choice.set(level)
-        self.lbl_mode_hint.configure(text='写入 Sound / %s 的 Make-Up Gain。所选音乐层级在主页面修改。源增益只读取并计入 Output。' % level)
-        self.mode_summary.configure(text='写入 Sound / %s 的 Make-Up Gain' % level)
-        if self.has_selection:
-            self.has_selection = False
-            self.lbl_sel.configure(text='增益模式已更改，请重新读取选区')
-        self._invalidate_preview('增益模式已更改，请重新读取选区并测量。')
+        target = level if kind == 'music' else 'Sound'
+        self.lbl_mode_hint.configure(text='写入 %s 的 Make-Up Gain。源增益只读取并计入 Output。' % target)
+        self.mode_summary.configure(text='写入 %s 的 Make-Up Gain' % target)
+        label = processing.KINDS.get(kind, '请选择处理类型')
+        rule = processing.RULES[self.reduce_var.get()]
+        self.processing_summary_var.set('%s · %s' % (label, rule) if kind else label)
+        self.reduce_hint.configure(text='按路由后 Output 判断，未超标保持原增益。'
+                                   if self.reduce_var.get() else '按路由后 Output 调整，较小声的对象也会提高增益。')
+        self.processing_hint.configure(text=(
+            '只处理 Music Track，按下方所选层级写入。' if kind == 'music' else
+            '只处理 Sound，包括音效与人声。' if kind == 'sound' else
+            '先选择处理类型，展开对应选项。'))
+
+    def _save_processing_profile(self):
+        kind = self._active_processing_kind
+        if not kind or self._processing_switching:
+            return
+        self._bus_targets_by_metric[self._active_metric].update(
+            {name: var.get() for name, var in self._target_entries.items()})
+        self.bus_targets = dict(self._bus_targets_by_metric[self._active_metric])
+        self.processing_profiles[kind] = {
+            'reduce_only': self.reduce_var.get(), 'metric': self.metric_var.get(),
+            'music_write_level': self.music_level_var.get(),
+            'targets': {metric: dict(values) for metric, values in self._bus_targets_by_metric.items()}}
+        try:
+            processing.save_profiles(BASE, self.processing_profiles)
+        except OSError as exc:
+            self.log('处理偏好无法保存，本次选择仍有效：%s' % exc)
+
+    def _on_processing_kind_change(self):
+        kind = self.processing_kind_var.get()
+        if kind == self._active_processing_kind:
+            return
+        if self.working or kind not in processing.KINDS:
+            self.processing_kind_var.set(self._active_processing_kind)
+            return
+        self._save_processing_profile()
+        self._processing_switching = True
+        self._active_processing_kind = kind
+        profile = self.processing_profiles[kind]
+        self._bus_targets_by_metric = {metric: dict(values) for metric, values in profile['targets'].items()}
+        self._active_metric = profile['metric']
+        self.bus_targets = dict(self._bus_targets_by_metric[self._active_metric])
+        self.music_level_var.set(profile['music_write_level'])
+        self.metric_var.set(profile['metric'])
+        self.reduce_var.set(profile['reduce_only'])
+        self.has_selection = False
+        self._buses = []
+        self._render_targets([])
+        self._ui_inputs = [w for w in self._ui_inputs if w not in self._lang_buttons]
+        for widget in self.frm_langs.winfo_children():
+            widget.destroy()
+        self.lang_vars, self._lang_buttons = {}, []
+        ttk.Label(self.frm_langs, text='读取选区后显示可用语言', style='Hint.TLabel').pack(anchor='w')
+        self.processing_options.pack(fill='x', after=self.processing_hint)
+        if kind == 'music':
+            self.music_options.pack(fill='x', before=self.rule_options)
+        else:
+            self.music_options.pack_forget()
+        if self.pipe:
+            self.pipe.processing_kind = kind
+            self.pipe.selection_processing_kind = None
+            self.pipe.sounds, self.pipe.rows, self.pipe.plan, self.pipe.medias = [], [], [], []
+        self._processing_switching = False
+        self.lbl_sel.configure(text='已选择%s，请重新读取选区' % processing.KINDS[kind])
+        self.settings_canvas.yview_moveto(0)
+        self._refresh_processing_copy()
+        self._on_metric_change()
+        self._save_processing_profile()
+        self._invalidate_preview('处理类型已更改，请重新读取选区并测量。')
 
     def _on_music_level_change(self):
+        if self._processing_switching:
+            return
         self.has_selection = False
         self.lbl_sel.configure(text='音乐写入层级已更改，请重新读取选区')
-        self._on_mode_change()
+        self._refresh_processing_copy()
+        self._save_processing_profile()
         self._invalidate_preview('音乐写入层级已更改，请重新读取选区并测量。')
 
     def _on_metric_change(self):
+        if self._processing_switching:
+            return
         metric = self.metric_var.get()
         if metric != self._active_metric:
             self._bus_targets_by_metric[self._active_metric].update(
@@ -779,6 +889,7 @@ class App:
             '整段综合响度，按完整增益与路由链计算 Output。'
             if metric == 'integrated' else '400ms 最大瞬时响度，按完整增益与路由链计算 Output。'))
         self._invalidate_preview('响度标准已更改，请重新测量后应用。')
+        self._save_processing_profile()
 
     # ---------------- 日志 / 状态 ----------------
 
@@ -1234,8 +1345,11 @@ class App:
                     text='%d 个 Sound / Music Track，%d 个 Bus，%d 个 media'
                          % (n_sound, len(buses), n_media))
             else:
-                self.lbl_sel.configure(text='%d 个 Sound / Music Track，%d 个 Bus'
-                                            % (n_sound, len(buses)))
+                label = processing.KINDS.get(self.processing_kind_var.get(), '音频')
+                excluded = len(getattr(self.pipe, 'excluded_objects', []))
+                suffix = '；排除其他类型 %d 个' % excluded if excluded else ''
+                self.lbl_sel.configure(text='%s：%d 个对象，%d 个 Bus%s'
+                                      % (label, n_sound, len(buses), suffix))
             self._render_targets(buses)
             self._render_langs(langs)
             self._status('已读取选区，可测量')
@@ -1390,11 +1504,12 @@ class App:
 
         self.btn_reset.configure(state='normal' if connected else 'disabled')
         self.btn_connect.configure(state='normal')
-        self.btn_read.configure(state='normal' if connected else 'disabled')
+        kind_ready = self.processing_kind_var.get() in processing.KINDS
+        self.btn_read.configure(state='normal' if connected and kind_ready else 'disabled')
         self.btn_measure.configure(
-            state='normal' if (connected and self.has_selection) else 'disabled')
+            state='normal' if (connected and kind_ready and self.has_selection) else 'disabled')
         self.btn_prob.configure(state='normal' if connected and self.has_selection and self.prob_enabled.get() else 'disabled')
-        plan_ok = connected and self.has_plan
+        plan_ok = connected and kind_ready and self.has_plan
         self.btn_apply.configure(state='normal' if plan_ok else 'disabled')
         self.btn_report.configure(state='normal' if connected and (self.has_preview or self.has_plan) else 'disabled')
 
@@ -1471,16 +1586,21 @@ class App:
     def on_read(self):
         if self.working or not self.pipe:
             return
+        processing_kind = self.processing_kind_var.get()
+        if processing_kind not in processing.KINDS:
+            self._status('请先选择处理类型：音乐或音效 / 人声')
+            return
         self._invalidate_preview('正在读取选区，原预览已失效。')
         self.has_selection = False
         self._set_buttons_working(True)
         self._status('读取选区...')
         mode = 'object'
-        music_level = self.music_level_var.get()
+        music_level = self.music_level_var.get() if processing_kind == 'music' else 'track'
 
         def worker():
             try:
                 self.pipe.mode = mode
+                self.pipe.processing_kind = processing_kind
                 self.pipe.music_write_level = music_level
                 sounds = self.pipe.read_selection()
                 if mode == 'perlang':
@@ -1512,7 +1632,7 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def on_measure(self):
-        if self.working or not self.pipe:
+        if self.working or not self.pipe or not self.has_selection:
             return
         try:
             targets = self._collect_targets()
@@ -1523,7 +1643,7 @@ class App:
         self._set_buttons_working(True)
         self._status('测量响度中...')
         mode = 'object'
-        music_level = self.music_level_var.get()
+        music_level = self.music_level_var.get() if self.processing_kind_var.get() == 'music' else 'track'
         pad = self.pad_var.get()
         guard = self.guard_var.get()
         metric = self.metric_var.get()
@@ -1577,12 +1697,14 @@ class App:
         if self.working or not self.pipe or not self.has_plan or not self.pipe.plan:
             return
         n = len(self.pipe.plan)
-        prop = 'Sound / %s 的 Make-Up Gain' % pipeline.MUSIC_WRITE_LEVELS[self.pipe.music_write_level]
+        prop = '%s 的 Make-Up Gain' % (pipeline.MUSIC_WRITE_LEVELS[self.pipe.music_write_level]
+                                      if self.pipe.processing_kind == 'music' else 'Sound')
+        rule = processing.RULES[self.pipe.reduce_only]
         if not messagebox.askyesno(
                 '确认写入',
-                '将向 Wwise 写入 %d 条 %s。\n\n'
+                '将向 Wwise 写入 %d 条 %s。\n处理类型：%s\n增益规则：%s\n\n'
                 '此操作会修改当前项目（可在 Wwise 中撤销）。\n'
-                '确认继续？' % (n, prop)):
+                '确认继续？' % (n, prop, processing.KINDS[self.pipe.processing_kind], rule)):
             return
         self._set_buttons_working(True)
         self._status('写入中...')
@@ -1832,7 +1954,7 @@ def main():
             style.theme_use('vista')
     except Exception:
         pass
-    App(root, check_updates=not health_path)
+    App(root)
     if health_path:
         root.update_idletasks()
         ffmpeg = find_ffmpeg()
