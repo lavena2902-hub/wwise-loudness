@@ -13,3 +13,4 @@ last_write_report.json
 update_config.json
 release-package.json
 *.tmp
+processing_config.json
