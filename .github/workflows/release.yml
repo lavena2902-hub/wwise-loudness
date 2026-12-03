@@ -39,6 +39,10 @@ jobs:
         env:
           WWISE_UI_LAYOUT_TESTS: '1'
         run: python source/test_hover_menu.py
+      - name: Verify processing categories and layout
+        env:
+          WWISE_UI_LAYOUT_TESTS: '1'
+        run: python source/test_processing.py
       - name: Verify language filtering and layout
         env:
           WWISE_UI_LAYOUT_TESTS: '1'
