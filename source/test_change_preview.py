@@ -157,6 +157,10 @@ class LayoutTests(unittest.TestCase):
         self.addCleanup(root.destroy)
         with patch.object(app, 'BASE', os.path.dirname(__file__)):
             ui = app.App(root, check_updates=False)
+        # A transient window cannot map while its owner is withdrawn on Windows.
+        # Show the owner on the isolated CI desktop before checking child sizes.
+        root.deiconify()
+        root.update()
         for scaling in (1.0, 1.5, 2.0, 2.5):
             root.tk.call('tk', 'scaling', scaling)
             dialog = preview.ChangePreviewDialog(root, '预览', entries(2000), [], Mock(), Mock())
