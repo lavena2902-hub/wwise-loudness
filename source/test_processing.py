@@ -1,5 +1,6 @@
 """Mixed Wwise scopes, independent preferences and UI transitions; no native UI."""
 import copy
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -178,20 +179,39 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(processing.load_profiles(self.folder), profiles)
         self.assertEqual(profiles['sound']['metric'], 'momentary')
 
+    def test_peak_policy_migrates_old_profiles_and_persists_per_category(self):
+        old = processing.defaults()
+        for profile in old.values():
+            profile.pop('peak_guard')
+        (self.folder / 'processing_config.json').write_text(
+            json.dumps({'schema': 1, 'profiles': old}), encoding='utf-8')
+        profiles = processing.load_profiles(self.folder)
+        self.assertTrue(profiles['music']['peak_guard'])
+        self.assertFalse(profiles['sound']['peak_guard'])
+        profiles['music']['peak_guard'] = False
+        profiles['sound']['peak_guard'] = True
+        processing.save_profiles(self.folder, profiles)
+        self.assertEqual(processing.load_profiles(self.folder), profiles)
+
     def test_ui_switch_restores_rules_targets_and_hides_music_options(self):
         ui = app.App.__new__(app.App)
         ui.working = False
         ui._active_processing_kind, ui._processing_switching = '', False
         ui.processing_profiles = processing.defaults()
         ui.processing_kind_var, ui.reduce_var = Var('music'), Var(True)
+        ui.guard_var = Var(True)
         ui.music_level_var, ui.metric_var = Var('track'), Var('momentary')
         ui._target_entries, ui._bus_targets_by_metric = {}, {'momentary': {}, 'integrated': {}}
         ui._active_metric = 'momentary'
+        ui.mode_var = Var('object')
+        ui._language_target_entries = {}
+        ui._language_targets_by_metric = {'momentary': {}, 'integrated': {}}
+        ui._toggle_preview_details = Mock()
         ui._lang_buttons, ui._ui_inputs = [], []
         ui.has_selection = True
         ui.pipe = Mock(sounds=['stale'], rows=['stale'], plan=['stale'], medias=['stale'])
         for name in ['frm_langs', 'processing_options', 'processing_hint', 'music_options',
-                     'rule_options', 'lbl_sel', 'settings_canvas']:
+                     'rule_options', 'lbl_sel', 'settings_canvas', 'sound_options']:
             setattr(ui, name, Mock())
         ui.frm_langs.winfo_children.return_value = []
         ui._refresh_processing_copy = Mock()
@@ -204,6 +224,8 @@ class ProcessingTests(unittest.TestCase):
         with patch.object(app.ttk, 'Label', return_value=Mock()), patch.object(app, 'BASE', str(self.folder)):
             ui._on_processing_kind_change()
             self.assertTrue(ui.reduce_var.get())
+            self.assertTrue(ui.guard_var.get())
+            ui.guard_var.set(False)
             ui.reduce_var.set(False)
             ui._render_targets([('Shared Bus', 20)])
             ui._target_entries['Shared Bus'].set('-22')
@@ -215,6 +237,8 @@ class ProcessingTests(unittest.TestCase):
             ui.processing_kind_var.set('sound')
             ui._on_processing_kind_change()
             self.assertFalse(ui.reduce_var.get())
+            self.assertFalse(ui.guard_var.get())
+            ui.guard_var.set(True)
             self.assertEqual(ui.metric_var.get(), 'momentary')
             self.assertEqual(ui.bus_targets, {})
             ui.music_options.pack_forget.assert_called_once()
@@ -226,6 +250,7 @@ class ProcessingTests(unittest.TestCase):
             ui.processing_kind_var.set('music')
             ui._on_processing_kind_change()
             self.assertFalse(ui.reduce_var.get())
+            self.assertFalse(ui.guard_var.get())
             self.assertEqual(ui.metric_var.get(), 'integrated')
             self.assertEqual(ui.bus_targets, {'Shared Bus': '-26'})
             ui.metric_var.set('momentary')
@@ -234,6 +259,8 @@ class ProcessingTests(unittest.TestCase):
             stored = processing.load_profiles(self.folder)
             self.assertEqual(stored['sound']['targets']['momentary'], {'Shared Bus': '-18'})
             self.assertTrue(stored['sound']['reduce_only'])
+            self.assertTrue(stored['sound']['peak_guard'])
+            self.assertFalse(stored['music']['peak_guard'])
             ui._invalidate_preview.assert_called()
             ui.working = True
             ui.processing_kind_var.set('sound')

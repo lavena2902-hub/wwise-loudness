@@ -56,7 +56,9 @@ import event_report                                # noqa: E402
 import updater                                     # noqa: E402
 import feedback                                    # noqa: E402
 import processing                                  # noqa: E402
+import language_choices                            # noqa: E402
 from hover_menu import HoverMenuBar                  # noqa: E402
+from change_preview import ChangePreviewDialog, fit_window, work_area  # noqa: E402
 from pipeline import Pipeline, WaapiError, find_ffmpeg   # noqa: E402
 
 APP_TITLE = 'Wwise 响度与增益管理器'
@@ -76,10 +78,15 @@ class App:
         self._active_metric = 'momentary'
         self._buses = []
         self._target_entries = {}
+        self._language_target_entries = {}
+        self._language_targets_by_metric = {'momentary': {}, 'integrated': {}}
+        self._langs = []
+        self._language_inventory_read = False
         self.processing_profiles = processing.load_profiles(BASE)
         self._active_processing_kind = ''
         self._processing_switching = False
         self.working = False
+        self._pending_confirmation = None
         self.lang_vars = {}
         self.has_selection = False
         self.has_plan = False
@@ -295,6 +302,14 @@ class App:
         self.music_level_hint = ttk.Label(self.music_options, text='只写所选层级的 Make-Up Gain。',
                                           style='Hint.TLabel', wraplength=290)
         self.music_level_hint.pack(anchor='w', fill='x', pady=(6, 10))
+        self.sound_options = ttk.Frame(self.processing_options)
+        ttk.Label(self.sound_options, text='增益调整方式').pack(anchor='w', pady=(8, 4))
+        for label, value in [('统一调整 · Sound Make-Up Gain', 'object'),
+                             ('各语言独立 · 语言 Make-Up Gain', 'perlang')]:
+            radio = ttk.Radiobutton(self.sound_options, text=label, value=value,
+                                    variable=self.mode_var, command=self._on_mode_change)
+            radio.pack(anchor='w', pady=2)
+            self._ui_inputs.append(radio)
         self.rule_options = ttk.Frame(self.processing_options)
         self.rule_options.pack(fill='x', pady=(8, 0))
         ttk.Label(self.rule_options, text='增益规则', style='Section.TLabel').pack(anchor='w')
@@ -317,8 +332,10 @@ class App:
         self.language_group.pack(fill='x')
         lang_head = ttk.Frame(self.language_group)
         lang_head.pack(fill='x')
-        ttk.Label(lang_head, text='处理语言').pack(side='left')
-        ttk.Label(lang_head, text='默认全选', style='Hint.TLabel').pack(side='right')
+        self.language_title = ttk.Label(lang_head, text='处理语言')
+        self.language_title.pack(side='left')
+        self.language_caption = ttk.Label(lang_head, text='语音选基准语言', style='Hint.TLabel')
+        self.language_caption.pack(side='right')
         self.frm_langs = ttk.Frame(self.language_group)
         self.frm_langs.pack(fill='x', pady=(4, 0))
         ttk.Label(self.frm_langs, text='读取选区后显示可用语言', style='Hint.TLabel').pack(anchor='w')
@@ -326,7 +343,8 @@ class App:
         self.target_separator.pack(fill='x', pady=16)
         target_head = ttk.Frame(left)
         target_head.pack(fill='x')
-        ttk.Label(target_head, text='Bus 目标响度', style='Section.TLabel').pack(side='left')
+        self.target_title = ttk.Label(target_head, text='Bus 目标响度', style='Section.TLabel')
+        self.target_title.pack(side='left')
         self.target_unit = ttk.Label(target_head, text='LUFS-M', style='Hint.TLabel')
         self.target_unit.pack(side='right')
         metric_row = ttk.Frame(left)
@@ -349,8 +367,10 @@ class App:
         self.mode_summary.pack(anchor='w', fill='x', pady=(8, 6))
         self.pad_chk = ttk.Checkbutton(self.measure_options, text='短文件补救（估算）', variable=self.pad_var)
         self.pad_chk.pack(anchor='w')
-        self.guard_chk = ttk.Checkbutton(self.measure_options, text='削波护栏', variable=self.guard_var)
+        self.guard_chk = ttk.Checkbutton(self.measure_options, text='限制真峰值至 0 dBTP', variable=self.guard_var)
         self.guard_chk.pack(anchor='w')
+        self.guard_hint = ttk.Label(self.measure_options, style='Hint.TLabel', wraplength=290)
+        self.guard_hint.pack(anchor='w', fill='x', pady=(4, 0))
         self._ui_inputs.extend([self.pad_chk, self.guard_chk])
 
         right = ttk.Frame(split, style='Panel.TFrame', padding=(18, 16))
@@ -367,7 +387,10 @@ class App:
         self.details_chk = ttk.Checkbutton(preview_head, text='显示测量细节', variable=self.show_measure_details,
                                            style='Panel.TCheckbutton', command=self._toggle_preview_details)
         self.details_chk.pack(side='right', padx=(0, 12))
-        self.preview_hint = ttk.Label(right, text='核对路由后的 Output 响度与增益，确认后再应用。', style='PanelHint.TLabel')
+        self.preview_hint = ttk.Label(right, text='核对路由后的 Output 响度与增益，确认后再应用。',
+                                      style='PanelHint.TLabel', wraplength=520)
+        self.preview_hint.bind('<Configure>', lambda event:
+            self.preview_hint.configure(wraplength=max(200, event.width)))
         self.preview_hint.grid(row=1, column=0, sticky='ew', pady=(6, 14))
         tableframe = ttk.Frame(right, style='Panel.TFrame')
         tableframe.grid(row=2, column=0, sticky='nsew')
@@ -587,8 +610,9 @@ class App:
 
     def _toggle_preview_details(self):
         columns = ('sound', 'lang', 'source', 'chain', 'current', 'target', 'gain', 'output', 'status')
-        self.preview.configure(displaycolumns=columns if self.show_measure_details.get() else
-                               ('sound', 'current', 'target', 'gain', 'output', 'status'))
+        compact = (('sound', 'lang', 'current', 'target', 'gain', 'output', 'status') if self.mode_var.get() == 'perlang' else
+                   ('sound', 'current', 'target', 'gain', 'output', 'status'))
+        self.preview.configure(displaycolumns=columns if self.show_measure_details.get() else compact)
         self.preview.xview_moveto(0)
 
     def _show_advanced(self):
@@ -629,10 +653,10 @@ class App:
             panel = window._content_panel
             width = max(window._initial_size[0], panel.winfo_reqwidth())
             height = max(window._initial_size[1], panel.winfo_reqheight())
-            window.minsize(max(window._minimum_size[0], panel.winfo_reqwidth()),
-                           max(window._minimum_size[1], panel.winfo_reqheight()))
-            window.geometry('%dx%d+%d+%d' % (width, height,
-                            self.root.winfo_rootx() + 40, self.root.winfo_rooty() + 80))
+            geometry, minimum = fit_window((width, height), window._minimum_size,
+                work_area(self.root), (self.root.winfo_rootx() + 40, self.root.winfo_rooty() + 60))
+            window.minsize(*minimum)
+            window.geometry('%dx%d+%d+%d' % geometry)
             window._shown_once = True
         window.deiconify()
         window.lift()
@@ -667,7 +691,7 @@ class App:
         self.lbl_sel.configure(wraplength=width)
         if hasattr(self, 'metric_hint'):
             self.metric_hint.configure(wraplength=width)
-        for name in ('music_level_hint', 'mode_summary', 'reduce_hint', 'processing_hint'):
+        for name in ('music_level_hint', 'mode_summary', 'reduce_hint', 'processing_hint', 'guard_hint'):
             getattr(self, name).configure(wraplength=width)
         for label in self._target_labels:
             if label.winfo_exists():
@@ -676,6 +700,11 @@ class App:
 
     def _layout_languages(self, width):
         if not self._lang_buttons:
+            return
+        if self.mode_var.get() == 'perlang':
+            for label in getattr(self, '_language_labels', []):
+                label.configure(wraplength=max(70, width - 150))
+            self._lang_note.configure(wraplength=width)
             return
         widest = max(cb.winfo_reqwidth() for cb in self._lang_buttons)
         columns = 2 if 2 * (widest + 12) <= width else 1
@@ -719,8 +748,9 @@ class App:
             for item in self.preview.get_children():
                 tags = self.preview.item(item, 'tags')
                 self.preview.item(item, tags=tuple(t for t in tags if t != 'stale') + ('stale',))
-                if 'skip' not in tags:
-                    self.preview.set(item, 'status', '需重新测量')
+                if 'skip' not in tags and 'stale' not in tags:
+                    status = self.preview.set(item, 'status')
+                    self.preview.set(item, 'status', status + '；需重新测量')
             self.detail_var.set(reason)
         if had_plan:
             self._status(reason)
@@ -745,7 +775,8 @@ class App:
                 number(p.get('current_output_lufs')),
                 number(p.get('target')), number(p.get('new_volume_offset', p.get('new_makeup_gain'))),
                 number(p.get('output_lufs', p.get('output_max_m'))),
-                '短文件估算' if p.get('padded') else '有限制 · 见日志' if note else
+                (('短文件估算；' if p.get('padded') else '') + note) if note else
+                '短文件估算' if p.get('padded') else
                 '待写入 · 影响 %d 个音频对象' % p['member_count'] if p.get('member_count', 0) > 1 else '待写入'), tags=tags)
         kept = getattr(self.pipe, 'unchanged', [])
         kept_tags = set()
@@ -760,27 +791,46 @@ class App:
             self.preview.insert('', 'end', values=(name, lang, number(p['src_lufs']),
                 number(fixed), number(p['current_output_lufs']), number(p['target']),
                 number(old), number(p['output_lufs']), p['note']), tags=('keep',))
+        media_tags = {'%s[%s]' % (m['sound_name'], m['lang']): m
+                      for m in getattr(self.pipe, 'medias', [])} if self.pipe.mode == 'perlang' else {}
         for name, why in self.pipe.skipped:
             if (name, why) not in kept_tags:
-                self.preview.insert('', 'end', values=(name, '', '', '', '', '', '', '', why), tags=('skip',))
+                source = media_tags.get(name, {})
+                self.preview.insert('', 'end', values=(source.get('sound_name', name), source.get('lang', ''),
+                    '', '', '', '', '', '', why), tags=('skip',))
         if self.preview.get_children():
             self.preview_empty.place_forget()
         else:
             self.preview_empty.place(relx=.5, rely=.46, anchor='center')
             self.empty_copy.configure(text='本次没有可预览的结果。请检查选区与操作日志。')
-        self.preview_hint.configure(text='%d 条可写入 · %d 条保持不变 · %d 条跳过 · %s / 增益 dB' % (
+        summary = '%d 条可写入 · %d 条保持不变 · %d 条跳过 · %s / 增益 dB' % (
             len(self.pipe.plan), len(kept), len(self.pipe.skipped) - len(kept),
-            'LUFS-I' if self.metric_var.get() == 'integrated' else 'LUFS-M'))
+            'LUFS-I' if self.metric_var.get() == 'integrated' else 'LUFS-M')
+        if any(len({s['lang'] for s in p.get('language_outputs', [])}) > 1 for p in self.pipe.plan):
+            summary += '\n多语言按最响版本校准，其他语言可能低于目标；各语言预计 Output 见日志。'
+        self.preview_hint.configure(text=summary)
         self.detail_var.set('选择一行查看完整名称。棕色文字表示估算或增益限制，详情见日志。')
 
     def _on_mode_change(self):
-        """Keep the user-authorized write target fixed to object Make-Up Gain."""
-        self.mode_var.set('object')
+        if self._processing_switching:
+            return
+        if not self.processing_kind_var.get():
+            self._refresh_processing_copy()
+            self._toggle_preview_details()
+            return
+        if self.processing_kind_var.get() != 'sound':
+            self.mode_var.set('object')
+        self._save_processing_profile()
+        self.has_selection = False
+        self._langs = []
+        self._language_inventory_read = False
+        self.lang_vars = {}
+        self._render_targets([])
+        self._render_langs([])
         self._refresh_processing_copy()
-        if self.has_selection:
-            self.has_selection = False
-            self.lbl_sel.configure(text='增益模式已更改，请重新读取选区')
-        self._invalidate_preview('增益模式已更改，请重新读取选区并测量。')
+        self._toggle_preview_details()
+        self.lbl_sel.configure(text='增益调整方式已更改，请重新读取选区')
+        self._invalidate_preview('增益调整方式已更改，请重新读取选区并测量。')
 
     def _refresh_processing_copy(self):
         kind = self.processing_kind_var.get()
@@ -792,16 +842,28 @@ class App:
         }[self.music_level_var.get()]
         self.music_level_hint.configure(text=scope_hint)
         self.music_level_choice.set(level)
-        target = level if kind == 'music' else 'Sound'
-        self.lbl_mode_hint.configure(text='写入 %s 的 Make-Up Gain。源增益只读取并计入 Output。' % target)
+        independent = kind == 'sound' and self.mode_var.get() == 'perlang'
+        target = level if kind == 'music' else '各语言音频源' if independent else 'Sound'
+        self.language_title.configure(text='语言与目标响度' if independent else '处理语言')
+        self.language_caption.configure(text='分别调整' if independent else '语音选基准语言')
+        self.target_title.configure(text='响度标准' if independent else 'Bus 目标响度')
+        if independent:
+            self.frm_targets.pack_forget()
+        else:
+            self.frm_targets.pack(fill='x', after=self.metric_hint)
+        self.lbl_mode_hint.configure(text='写入 %s 的 Make-Up Gain。Output 计入源、父级和 Bus 固定增益；\n'
+            '效果器、RTPC、状态和距离衰减需通过实际播放复核。' % target)
         self.mode_summary.configure(text='写入 %s 的 Make-Up Gain' % target)
         label = processing.KINDS.get(kind, '请选择处理类型')
         rule = processing.RULES[self.reduce_var.get()]
         self.processing_summary_var.set('%s · %s' % (label, rule) if kind else label)
         self.reduce_hint.configure(text='按路由后 Output 判断，未超标保持原增益。'
                                    if self.reduce_var.get() else '按路由后 Output 调整，较小声的对象也会提高增益。')
+        self.guard_hint.configure(text='真峰值优先：可能达不到目标响度，预览会注明差值。'
+            if self.guard_var.get() else '目标响度优先：不按 0 dBTP 降低增益，需检查最终输出峰值。')
         self.processing_hint.configure(text=(
             '只处理 Music Track，按下方所选层级写入。' if kind == 'music' else
+            '分别调整语言 Make-Up Gain，共享 Sound 增益保持原值。' if independent else
             '只处理 Sound，包括音效与人声。' if kind == 'sound' else
             '先选择处理类型，展开对应选项。'))
 
@@ -812,9 +874,14 @@ class App:
         self._bus_targets_by_metric[self._active_metric].update(
             {name: var.get() for name, var in self._target_entries.items()})
         self.bus_targets = dict(self._bus_targets_by_metric[self._active_metric])
+        self._language_targets_by_metric[self._active_metric].update(
+            {name: var.get() for name, var in self._language_target_entries.items()})
         self.processing_profiles[kind] = {
             'reduce_only': self.reduce_var.get(), 'metric': self.metric_var.get(),
+            'peak_guard': self.guard_var.get(),
             'music_write_level': self.music_level_var.get(),
+            'write_mode': self.mode_var.get() if kind == 'sound' else 'object',
+            'language_targets': {metric: dict(values) for metric, values in self._language_targets_by_metric.items()},
             'targets': {metric: dict(values) for metric, values in self._bus_targets_by_metric.items()}}
         try:
             processing.save_profiles(BASE, self.processing_profiles)
@@ -833,10 +900,17 @@ class App:
         self._active_processing_kind = kind
         profile = self.processing_profiles[kind]
         self._bus_targets_by_metric = {metric: dict(values) for metric, values in profile['targets'].items()}
+        self._language_targets_by_metric = {metric: dict(profile.get('language_targets', {}).get(metric, {}))
+                                            for metric in ('momentary', 'integrated')}
+        self._language_target_entries = {}
+        self._langs = []
+        self._language_inventory_read = False
+        self.mode_var.set(profile.get('write_mode', 'object') if kind == 'sound' else 'object')
         self._active_metric = profile['metric']
         self.bus_targets = dict(self._bus_targets_by_metric[self._active_metric])
         self.music_level_var.set(profile['music_write_level'])
         self.metric_var.set(profile['metric'])
+        self.guard_var.set(profile['peak_guard'])
         self.reduce_var.set(profile['reduce_only'])
         self.has_selection = False
         self._buses = []
@@ -848,9 +922,11 @@ class App:
         ttk.Label(self.frm_langs, text='读取选区后显示可用语言', style='Hint.TLabel').pack(anchor='w')
         self.processing_options.pack(fill='x', after=self.processing_hint)
         if kind == 'music':
+            self.sound_options.pack_forget()
             self.music_options.pack(fill='x', before=self.rule_options)
         else:
             self.music_options.pack_forget()
+            self.sound_options.pack(fill='x', before=self.rule_options)
         if self.pipe:
             self.pipe.processing_kind = kind
             self.pipe.selection_processing_kind = None
@@ -859,6 +935,7 @@ class App:
         self.lbl_sel.configure(text='已选择%s，请重新读取选区' % processing.KINDS[kind])
         self.settings_canvas.yview_moveto(0)
         self._refresh_processing_copy()
+        self._toggle_preview_details()
         self._on_metric_change()
         self._save_processing_profile()
         self._invalidate_preview('处理类型已更改，请重新读取选区并测量。')
@@ -879,9 +956,13 @@ class App:
         if metric != self._active_metric:
             self._bus_targets_by_metric[self._active_metric].update(
                 {name: var.get() for name, var in self._target_entries.items()})
+            self._language_targets_by_metric[self._active_metric].update(
+                {name: var.get() for name, var in self._language_target_entries.items()})
             self._active_metric = metric
             self.bus_targets = dict(self._bus_targets_by_metric[metric])
             self._render_targets(self._buses)
+            if self.mode_var.get() == 'perlang':
+                self._render_langs(self._langs)
         unit = 'LUFS-I' if metric == 'integrated' else 'LUFS-M'
         self.target_unit.configure(text=unit)
         self.preview.heading('source', text='源 ' + unit)
@@ -1333,6 +1414,7 @@ class App:
             # item = ('selection', n_sound, bus_list, lang_list, n_media, mode)
             _, n_sound, buses, langs, n_media, mode = item
             self.has_selection = True
+            self._language_inventory_read = True
             self.preview.delete(*self.preview.get_children())
             self.preview_empty.place(relx=.5, rely=.46, anchor='center')
             self.empty_copy.configure(text='选区已就绪。设置左侧目标后，点击「测量并预览」。')
@@ -1342,7 +1424,7 @@ class App:
             self.has_preview = False
             if mode == 'perlang':
                 self.lbl_sel.configure(
-                    text='%d 个 Sound / Music Track，%d 个 Bus，%d 个 media'
+                    text='%d 个 Sound，%d 个 Bus，%d 个语言音频源'
                          % (n_sound, len(buses), n_media))
             else:
                 label = processing.KINDS.get(self.processing_kind_var.get(), '音频')
@@ -1352,7 +1434,8 @@ class App:
                                       % (label, n_sound, len(buses), suffix))
             self._render_targets(buses)
             self._render_langs(langs)
-            self._status('已读取选区，可测量')
+            self._status('请先勾选要校准的语音基准语言。' if self._checked_langs() == []
+                         else '已读取选区，可测量')
             self.progress.configure(value=0)
         elif kind == 'plan_ready':
             n_plan, n_skip = item[1], item[2]
@@ -1398,12 +1481,11 @@ class App:
             self._status('操作失败，请查看日志后重试')
             messagebox.showerror('错误', item[1])
         elif kind == 'reset_preview':
-            self.root.after(150, lambda: self._confirm_reset(item[1], item[2]))
+            self._confirm_reset(item[1], item[2])
         elif kind == 'prob_preview':
-            self.root.after(150, lambda: self._confirm_probability(item[1]))
+            self._confirm_probability(item[1])
         elif kind == 'idle':
-            self.working = False
-            self._set_buttons_working(False)
+            self._set_buttons_working(bool(getattr(self, '_pending_confirmation', None)))
             self.progress.configure(value=0)
             self.lbl_progress.configure(text='')
 
@@ -1415,6 +1497,8 @@ class App:
             w.destroy()
         self._target_entries = {}
         self._target_labels = []
+        if self.mode_var.get() == 'perlang':
+            return
         if not buses:
             ttk.Label(self.frm_targets, text='未发现 Bus', style='Hint.TLabel').pack(anchor='w')
             return
@@ -1437,6 +1521,12 @@ class App:
             var.trace_add('write', self._settings_changed)
 
     def _render_langs(self, langs):
+        previous = {lg: var.get() for lg, var in self.lang_vars.items()}
+        self._langs = list(langs)
+        mode = self.mode_var.get()
+        choices = language_choices.default_choices(langs, previous, self.processing_kind_var.get(), mode)
+        self._language_target_entries = {}
+        self._language_labels = []
         self._ui_inputs = [w for w in self._ui_inputs if w not in self._lang_buttons]
         for w in self.frm_langs.winfo_children():
             w.destroy()
@@ -1444,22 +1534,53 @@ class App:
         self._lang_buttons = []
         self.language_group.pack(fill='x', before=self.target_separator)
         if not langs:
-            ttk.Label(self.frm_langs, text='未找到语言源，请检查选区中的音频文件。',
+            text = ('未找到语言源，请检查选区中的音频文件。' if self._language_inventory_read else
+                    '读取选区后显示语言与目标。' if mode == 'perlang' else '读取选区后显示可用语言。')
+            ttk.Label(self.frm_langs, text=text,
                       style='Hint.TLabel').pack(anchor='w')
             return
+        self.frm_langs.columnconfigure(0, weight=1)
         for i, (lg, cnt) in enumerate(langs):
-            var = tk.BooleanVar(value=True)
+            var = tk.BooleanVar(value=choices[lg])
             self.lang_vars[lg] = var
             cb = ttk.Checkbutton(self.frm_langs, text='%s (%d)' % (lg, cnt), variable=var)
-            cb.grid(row=i // 2, column=i % 2, sticky='w', padx=(0, 12))
+            if mode == 'perlang':
+                row = ttk.Frame(self.frm_langs)
+                row.grid(row=i, column=0, sticky='ew', pady=(4, 6))
+                row.columnconfigure(1, weight=1)
+                cb.destroy()
+                cb = ttk.Checkbutton(row, variable=var)
+                cb.grid(row=0, column=0, rowspan=2, sticky='nw', padx=(0, 4))
+                label = ttk.Label(row, text=lg, wraplength=140)
+                label.grid(row=0, column=1, sticky='ew', padx=(0, 4))
+                self._language_labels.append(label)
+                ttk.Label(row, text='%d 个音频源' % cnt, style='Hint.TLabel').grid(row=1, column=1, sticky='w')
+                default = processing.default_language_target(lg)
+                value = self._language_targets_by_metric[self.metric_var.get()].get(lg, default)
+                target_var = tk.StringVar(value=value)
+                self._language_target_entries[lg] = target_var
+                entry = ttk.Entry(row, textvariable=target_var, width=7, justify='right')
+                entry.grid(row=0, column=2, rowspan=2, padx=(4, 0))
+                unit = 'LUFS-I' if self.metric_var.get() == 'integrated' else 'LUFS-M'
+                ttk.Label(row, text=unit, style='Hint.TLabel').grid(row=0, column=3, rowspan=2, padx=(6, 0))
+                self._ui_inputs.append(entry)
+                target_var.trace_add('write', self._settings_changed)
+            else:
+                cb.grid(row=i // 2, column=i % 2, sticky='w', padx=(0, 12))
             self._lang_buttons.append(cb)
             self._ui_inputs.append(cb)
-            var.trace_add('write', self._settings_changed)
+            var.trace_add('write', self._language_selection_changed)
         self._lang_note = ttk.Label(self.frm_langs,
-            text='按勾选语言计算路由后 Output。\nMake-Up Gain 会影响同一对象的全部语言。\n全不勾选时处理全部语言。',
+            text=language_choices.selection_hint(choices, mode),
             style='Hint.TLabel', wraplength=290)
         self._lang_note.grid(row=len(langs), column=0, sticky='w', pady=(6, 0))
         self._layout_languages(max(240, self.settings_canvas.winfo_width() - 24))
+
+    def _language_selection_changed(self, *args):
+        if hasattr(self, '_lang_note'):
+            self._lang_note.configure(text=language_choices.selection_hint(
+                {lg: var.get() for lg, var in self.lang_vars.items()}, self.mode_var.get()))
+        self._settings_changed()
 
     # ---------------- 按钮状态 ----------------
 
@@ -1507,7 +1628,8 @@ class App:
         kind_ready = self.processing_kind_var.get() in processing.KINDS
         self.btn_read.configure(state='normal' if connected and kind_ready else 'disabled')
         self.btn_measure.configure(
-            state='normal' if (connected and kind_ready and self.has_selection) else 'disabled')
+            state='normal' if (connected and kind_ready and self.has_selection and
+                              (not self.lang_vars or any(var.get() for var in self.lang_vars.values()))) else 'disabled')
         self.btn_prob.configure(state='normal' if connected and self.has_selection and self.prob_enabled.get() else 'disabled')
         plan_ok = connected and kind_ready and self.has_plan
         self.btn_apply.configure(state='normal' if plan_ok else 'disabled')
@@ -1522,6 +1644,22 @@ class App:
             self.undo_summary.configure(text='暂无可撤回的写入')
 
     def _collect_targets(self):
+        if self.mode_var.get() == 'perlang':
+            targets = {}
+            for language, var in self._language_target_entries.items():
+                if not self.lang_vars[language].get():
+                    continue
+                try:
+                    value = float(var.get().strip())
+                    if not math.isfinite(value) or value >= 0:
+                        raise ValueError()
+                except ValueError:
+                    raise WaapiError('语言 %s 的目标须为负数 LUFS，例如 -18' % language)
+                targets[language] = value
+            if not targets:
+                raise WaapiError('请至少勾选一种语言并填写目标响度')
+            self._language_targets_by_metric[self.metric_var.get()].update(targets)
+            return targets
         targets = {}
         for bus_name, var in self._target_entries.items():
             s = var.get().strip()
@@ -1537,8 +1675,10 @@ class App:
 
     def _checked_langs(self):
         picked = [lg for lg, v in self.lang_vars.items() if v.get()]
-        if not picked or len(picked) == len(self.lang_vars):
-            return None      # 全选或全不选 => 不过滤
+        if self.mode_var.get() == 'perlang':
+            return picked
+        if len(picked) == len(self.lang_vars):
+            return None      # All selected (or no language inventory): no filter.
         return picked
 
     # ---------------- 操作 ----------------
@@ -1594,7 +1734,7 @@ class App:
         self.has_selection = False
         self._set_buttons_working(True)
         self._status('读取选区...')
-        mode = 'object'
+        mode = self.mode_var.get()
         music_level = self.music_level_var.get() if processing_kind == 'music' else 'track'
 
         def worker():
@@ -1634,6 +1774,10 @@ class App:
     def on_measure(self):
         if self.working or not self.pipe or not self.has_selection:
             return
+        languages = self._checked_langs()
+        if languages == []:
+            self._status('请先勾选要校准的语音基准语言，再测量。')
+            return
         try:
             targets = self._collect_targets()
         except WaapiError as exc:
@@ -1642,13 +1786,12 @@ class App:
         self._invalidate_preview('正在重新测量，请等待新结果。')
         self._set_buttons_working(True)
         self._status('测量响度中...')
-        mode = 'object'
+        mode = self.mode_var.get()
         music_level = self.music_level_var.get() if self.processing_kind_var.get() == 'music' else 'track'
         pad = self.pad_var.get()
         guard = self.guard_var.get()
         metric = self.metric_var.get()
         reduce_only = self.reduce_var.get()
-        languages = self._checked_langs()
 
         def worker():
             try:
@@ -1665,7 +1808,7 @@ class App:
                     for p in self.pipe.plan:
                         by_bus[p['bus_name']].append(p['new_volume_offset'])
                     for bus, vals in by_bus.items():
-                        self.log('%s: %d 条，VolumeOffset %.1f~%.1f dB'
+                        self.log('%s: %d 条，语言 Make-Up Gain %.1f~%.1f dB'
                                  % (bus, len(vals), min(vals), max(vals)))
                 else:
                     for p in self.pipe.plan:
@@ -1684,6 +1827,10 @@ class App:
                     if p.get('note'):
                         self.log('%s [%s]：%s' % (p.get('sound_name', p.get('name')), p.get('lang', 'shared'), p['note']))
                     self.log('%s [%s] %s 源=%s 固定链=%s 当前Output=%s 目标=%s 新增益=%s 预计Output=%s' % (p.get('sound_name', p.get('name')), p.get('lang', 'shared'), pipeline.LOUDNESS_METRICS[metric], p['src_lufs'], p.get('fixed_chain', ''), p['current_output_lufs'], p['target'], p.get('new_volume_offset', p.get('new_makeup_gain')), p['output_lufs']))
+                    for source in p.get('language_outputs', []):
+                        self.log('  [%s] 当前 Output %.3f → 预计 Output %.3f %s' %
+                            (source['lang'], source['current_output_lufs'], source['output_lufs'],
+                             pipeline.LOUDNESS_METRICS[metric]))
                 self.q.put(('plan_ready', len(self.pipe.plan),
                             len(self.pipe.skipped)))
             except Exception as exc:
@@ -1698,13 +1845,21 @@ class App:
             return
         n = len(self.pipe.plan)
         prop = '%s 的 Make-Up Gain' % (pipeline.MUSIC_WRITE_LEVELS[self.pipe.music_write_level]
-                                      if self.pipe.processing_kind == 'music' else 'Sound')
+                                      if self.pipe.processing_kind == 'music' else '各语言音频源' if self.pipe.mode == 'perlang' else 'Sound')
         rule = processing.RULES[self.pipe.reduce_only]
+        language_summary = ''
+        if self.pipe.mode == 'perlang':
+            unit = pipeline.LOUDNESS_METRICS[self.pipe.loudness_metric]
+            targets = sorted(self.pipe.language_targets.items())
+            language_summary = '\n语言目标：\n' + '\n'.join('%s：%g %s' %
+                (lg[:28] + '…' if len(lg) > 28 else lg, value, unit) for lg, value in targets[:4])
+            if len(targets) > 4:
+                language_summary += '\n另有 %d 种语言，完整目标见预览。' % (len(targets) - 4)
         if not messagebox.askyesno(
                 '确认写入',
-                '将向 Wwise 写入 %d 条 %s。\n处理类型：%s\n增益规则：%s\n\n'
+                '将向 Wwise 写入 %d 条 %s。\n处理类型：%s\n增益规则：%s%s\n\n'
                 '此操作会修改当前项目（可在 Wwise 中撤销）。\n'
-                '确认继续？' % (n, prop, processing.KINDS[self.pipe.processing_kind], rule)):
+                '确认继续？' % (n, prop, processing.KINDS[self.pipe.processing_kind], rule, language_summary)):
             return
         self._set_buttons_working(True)
         self._status('写入中...')
@@ -1746,11 +1901,22 @@ class App:
         lines = ['%s · %s: %s → 0' % (e['name'], 'Voice Volume' if e['prop']=='Volume' else 'Make-Up Gain', e['old']) for e in entries]
         lines += ['跳过 %s：%s' % pair for pair in skipped]
         self.log('\n'.join(lines))
-        if not entries:
-            messagebox.showinfo('无需归零','选区没有需要修改的增益。\n' + '\n'.join(lines))
-            return
-        if not messagebox.askyesno('归零预览', '\n'.join(lines) + '\n\n确认将以上属性归零？'):
-            return
+        self._show_change_preview('增益归零预览', entries, skipped,
+                                  lambda: self._apply_reset(entries))
+
+    def _show_change_preview(self, title, entries, skipped, on_accept, confirm_label='确认归零'):
+        self._set_buttons_working(True)
+        def closed():
+            self._pending_confirmation = None
+            self._set_buttons_working(False)
+        try:
+            self._pending_confirmation = ChangePreviewDialog(self.root, title, entries, skipped,
+                on_accept, closed, confirm_label=confirm_label)
+        except Exception:
+            closed()
+            raise
+
+    def _apply_reset(self, entries):
         self._set_buttons_working(True)
         def worker():
             previous_report = self.pipe.last_write_report
@@ -1789,8 +1955,10 @@ class App:
             return
         preview = '\n'.join('%s: %s → %s' % (e['name'], e['old'], e['new']) for e in entries)
         self.log(preview)
-        if not messagebox.askyesno('Probability 预览', preview + '\n\n确认写入这些 Play Action？'):
-            return
+        self._show_change_preview('Probability 预览', [dict(e, prop='Probability') for e in entries], [],
+            lambda: self._apply_probability(entries), confirm_label='确认写入')
+
+    def _apply_probability(self, entries):
         self._set_buttons_working(True)
         def worker():
             previous_report = self.pipe.last_write_report
@@ -1813,6 +1981,8 @@ class App:
             return
         info = self.pipe.undo_info() or {}
         prop = info.get('prop', 'MakeUpGain')
+        for field, label in [('VolumeOffset', '语言 Make-Up Gain'), ('MakeUpGain', 'Make-Up Gain')]:
+            prop = prop.replace(field, label)
         if not messagebox.askyesno(
                 '确认撤回',
                 '将把 %s 条记录的 %s\n恢复到 %s 写入前的值。\n\n'
@@ -1954,7 +2124,7 @@ def main():
             style.theme_use('vista')
     except Exception:
         pass
-    App(root)
+    App(root, check_updates=not health_path)
     if health_path:
         root.update_idletasks()
         ffmpeg = find_ffmpeg()

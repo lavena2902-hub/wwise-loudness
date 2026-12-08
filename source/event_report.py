@@ -68,7 +68,10 @@ def collect_events(call, report):
         entry.update(name=obj.get('name') or entry['name'],
                      type=obj.get('type', ''), path=obj.get('path', ''))
     audio_ids = [oid for oid, obj in own.items() if obj.get('type') in AUDIO_HIERARCHY]
+    source_ids = [oid for oid, obj in own.items() if obj.get('type') == 'AudioFileSource']
     graph = dict(own)
+    if source_ids:
+        graph.update(query(source_ids, 'ancestors'))
     if audio_ids:
         graph.update(query(audio_ids, 'ancestors'))
         graph.update(query(audio_ids, 'descendants'))
@@ -90,6 +93,14 @@ def collect_events(call, report):
         if obj.get('type') in AUDIO_HIERARCHY:
             scope[oid].update(changed_audio.intersection(chain(oid)))
     for oid in audio_ids:
+        for ancestor in chain(oid):
+            if graph[ancestor].get('type') in AUDIO_HIERARCHY:
+                scope[ancestor].add(oid)
+    # A language source affects Events playing its Sound or ancestors, never sibling Sounds.
+    for oid in source_ids:
+        parent = (own[oid].get('parent') or {}).get('id')
+        if not parent or graph.get(parent, {}).get('type') != 'Sound':
+            raise ValueError('语言音频源缺少对应 Sound，无法确认 Event 关联')
         for ancestor in chain(oid):
             if graph[ancestor].get('type') in AUDIO_HIERARCHY:
                 scope[ancestor].add(oid)
@@ -127,7 +138,7 @@ def collect_events(call, report):
     report['events'] = sorted(events, key=lambda event: (event['name'].casefold(), event['path'], event['id']))
     report['unmatched_entries'] = [entry for entry in entries if entry['id'] not in associated]
     unsupported = [obj.get('name') or oid for oid, obj in own.items()
-                   if obj.get('type') not in AUDIO_HIERARCHY | {'Action'}]
+                   if obj.get('type') not in AUDIO_HIERARCHY | {'Action', 'AudioFileSource'}]
     if unsupported:
         report['lookup_complete'] = False
         report['warnings'].append('以下对象的 Event 影响范围未展开：' + '、'.join(unsupported))
@@ -191,13 +202,14 @@ def export_xlsx(report, path):
     setup(events_sheet, 'Wwise 写入后的受影响事件',
           ['序号', 'Event 名称', 'Event 路径', '改动对象数', '改动对象', 'Event ID'], [8, 38, 66, 14, 48, 40])
     for index, event in enumerate(events, 1):
-        names = list(dict.fromkeys(e['name'] for e in event['changes']))
+        names = list(dict.fromkeys(e['name'] + (' [' + e['language'] + ']' if e.get('language') else '')
+                                   for e in event['changes']))
         append(events_sheet, [index, event['name'], event['path'], event['object_count'], '\n'.join(names), event['id']])
     if not events:
         append(events_sheet, [None, 'Event 查询不完整' if not report.get('lookup_complete') else '本次未找到关联 Play Event'])
     setup(details_sheet, 'Wwise 实际改动明细',
-          ['Event 名称', 'Event 路径', '写入对象', '对象类型', '属性与单位', '写入前', '回读后', '变化量', '验证结果', '对象路径'],
-          [38, 60, 40, 26, 25, 14, 14, 14, 22, 66])
+          ['Event 名称', 'Event 路径', '写入对象', '对象类型', '属性与单位', '写入前', '回读后', '变化量', '验证结果', '对象路径', '语言', '目标响度', '预计 Output', '响度标准'],
+          [38, 60, 40, 26, 30, 14, 14, 14, 22, 66, 18, 14, 16, 18])
     detail_rows = [(event, entry) for event in events for entry in event['changes']]
     mapped = {entry['id'] for event in events for entry in event['changes']}
     detail_rows.extend((None, entry) for entry in changes if entry['id'] not in mapped)
@@ -205,11 +217,14 @@ def export_xlsx(report, path):
         raise ValueError('明细超过 Excel 工作表行数上限，请查看 JSON 写入记录')
     for event, entry in detail_rows:
         prop = {'MakeUpGain': 'Make-Up Gain (dB)', 'Volume': 'Voice Volume (dB)',
+                'VolumeOffset': '语言 Make-Up Gain (dB)',
                 'Probability': 'Probability (%)'}.get(entry['prop'], entry['prop'])
         old, new = entry['old'], entry['new']
         append(details_sheet, [event['name'] if event else '未找到关联 Event' if report.get('lookup_complete') else '关联未确认',
                               event['path'] if event else '', entry['name'], entry.get('type', ''), prop,
-                              old, new, new - old, '回读一致' if entry.get('verified') else '与计划不匹配', entry.get('path', '')])
+                              old, new, new - old, '回读一致' if entry.get('verified') else '与计划不匹配', entry.get('path', ''),
+                              entry.get('language', ''), entry.get('target'), entry.get('output_lufs'),
+                              {'momentary': 'Max LUFS-M', 'integrated': 'LUFS-I'}.get(entry.get('metric'), '')])
     for sheet in workbook:
         sheet.auto_filter.ref = 'A6:%s%d' % (get_column_letter(sheet.max_column), sheet.max_row)
         for row in sheet.iter_rows(min_row=7):
@@ -220,7 +235,7 @@ def export_xlsx(report, path):
                 if cell.row % 2 == 0:
                     cell.fill = PatternFill('solid', fgColor='F3F5F8')
                 if isinstance(cell.value, (int, float)):
-                    cell.number_format = '0.000' if sheet is details_sheet and cell.column in (6, 7, 8) else '#,##0'
+                    cell.number_format = '0.000' if sheet is details_sheet and cell.column in (6, 7, 8, 12, 13) else '#,##0'
                 if isinstance(cell.value, str):
                     width = sheet.column_dimensions[cell.column_letter].width
                     lines = max(lines, sum(max(1, math.ceil(len(line) * 1.5 / width)) for line in cell.value.split('\n')))

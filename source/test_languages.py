@@ -181,7 +181,7 @@ class LanguageTests(unittest.TestCase):
         pipe.read_selection = read_music
         value = lambda x: SimpleNamespace(get=lambda: x)
         ui = SimpleNamespace(working=False, has_selection=True, pipe=pipe, q=Queue(), log=lambda *_: None,
-            processing_kind_var=value('music'),
+            processing_kind_var=value('music'), mode_var=value('object'),
             music_level_var=value('track'), pad_var=value(False), guard_var=value(False),
             metric_var=value('integrated'), reduce_var=value(True), lang_vars={
                 'zh-CN': value(True), 'en-US': value(False), 'SFX': value(False)},
@@ -202,7 +202,7 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in pipe.plan], ['one'])
         self.assertEqual(pipe.plan[0]['current_output_lufs'], -23)
         ui.lang_vars = {'zh-CN': value(False), 'en-US': value(False)}
-        self.assertIsNone(ui._checked_langs())  # Preserve existing clear-all behavior.
+        self.assertEqual(ui._checked_langs(), [])  # Cleared selection must not process all languages.
 
 
 @unittest.skipUnless(os.environ.get('WWISE_UI_LAYOUT_TESTS') == '1', 'Tk checks run on isolated CI only')
@@ -212,7 +212,10 @@ class LanguageLayoutTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
-        ui = app.App(root, check_updates=False)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        with patch.object(app, 'BASE', temporary.name):
+            ui = app.App(root, check_updates=False)
         ui.processing_kind_var.set('sound')
         ui.pipe = SimpleNamespace(client=object(), plan=[], unchanged=[], skipped=[],
                                  has_undo=lambda: False, undo_info=lambda: None)
@@ -221,8 +224,9 @@ class LanguageLayoutTests(unittest.TestCase):
         languages = [('Chinese(Simplified)', 10), ('Spanish(Latin America)', 8), ('SFX', 2)]
         ui._handle_msg(('selection', 3, [('Voice', 3)], languages, 20, 'object'))
         self.assertEqual(list(ui.lang_vars), [name for name, _ in languages])
-        self.assertTrue(all(var.get() for var in ui.lang_vars.values()))
-        self.assertIsNone(ui._checked_langs())
+        self.assertEqual({name: var.get() for name, var in ui.lang_vars.items()},
+                         {name: name == 'SFX' for name, _ in languages})
+        self.assertEqual(ui._checked_langs(), ['SFX'])
         for geometry in ['1040x680', '1280x820', '1600x940']:
             root.geometry(geometry)
             root.deiconify()
@@ -233,10 +237,13 @@ class LanguageLayoutTests(unittest.TestCase):
                 self.assertLessEqual(button.winfo_x() + button.winfo_width(), ui.frm_langs.winfo_width())
             self.assertLessEqual(ui._lang_note.winfo_width(), ui.frm_langs.winfo_width())
         ui.has_plan = ui.has_preview = True
+        ui.lang_vars['Chinese(Simplified)'].set(True)
         ui.lang_vars['SFX'].set(False)
         self.assertFalse(ui.has_plan)
         self.assertFalse(ui.has_preview)
-        self.assertEqual(ui._checked_langs(), [name for name, _ in languages[:-1]])
+        self.assertEqual(ui._checked_langs(), ['Chinese(Simplified)'])
+        ui._handle_msg(('selection', 3, [('Voice', 3)], languages, 20, 'object'))
+        self.assertEqual(ui._checked_langs(), ['Chinese(Simplified)'])
         ui._set_buttons_working(True)
         self.assertTrue(all(str(button['state']) == 'disabled' for button in ui._lang_buttons))
 

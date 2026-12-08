@@ -5,8 +5,8 @@ Wwise 响度归一化流水线核心模块
 逻辑与 wwise-loudness skill 中的 loudness_normalize.py 一致，
 重构为带进度回调的类，供 tkinter GUI 调用。
 
-响度调整只写 Sound 或所选音乐层级的 MakeUpGain，影响该对象的全部源。
-音频源 VolumeOffset 只读取并计入 Output；兼容旧源增益撤回快照。
+统一调整写 Sound 或所选音乐层级的 MakeUpGain。
+各语言独立调整写 AudioFileSource.VolumeOffset（Wwise 语言 Make-Up Gain）。
 """
 import json
 import os
@@ -180,7 +180,8 @@ class Pipeline:
         self.skipped = []
         self.clipped = []
         self.medias = []          # per-language 模式：media 行
-        self.mode = 'object'       # Loudness writes only object MakeUpGain.
+        self.mode = 'object'
+        self.language_targets = {}
         self.music_write_level = 'track'
         self.processing_kind = 'all'  # Compatibility for CLI callers; GUI chooses music/sound.
         self.selection_processing_kind = None
@@ -188,6 +189,7 @@ class Pipeline:
         self._selected_objects = []
         self.routing_skipped = []
         self.loudness_metric = 'momentary'
+        self.peak_guard = True
         self.measurement_languages = None
         self.reduce_only = False
         self.unchanged = []
@@ -395,6 +397,11 @@ class Pipeline:
         return self.sounds
 
     def _validate_processing_scope(self):
+        if self.mode not in ('object', 'perlang'):
+            raise WaapiError('不支持的增益调整方式，请重新读取选区')
+        if self.mode == 'perlang' and (self.processing_kind == 'music' or
+                any(s.get('type') != 'Sound' for s in self.sounds)):
+            raise WaapiError('各语言独立调整只适用于音效 / 人声 Sound')
         if self.processing_kind not in ('all', 'music', 'sound'):
             raise WaapiError('请选择音乐或音效 / 人声处理类型')
         if self.processing_kind == 'all':
@@ -509,16 +516,19 @@ class Pipeline:
             'from': {'id': ids},
             'transform': [{'select': ['children']}],
             'options': {'return': ['id', 'name', 'type', 'parent',
-                                   'originalFilePath', 'VolumeOffset']}
+                                   'path', 'originalFilePath', 'VolumeOffset']}
         })
         src_map = {}
         for o in (r2 or {}).get('return') or []:
             p = o.get('parent') or {}
             pid = p.get('id') if isinstance(p, dict) else None
             fp = o.get('originalFilePath')
-            if pid and pid in info and fp and o.get('type') == 'AudioFileSource':
+            if pid and pid in info and o.get('type') == 'AudioFileSource':
                 src_map.setdefault(pid, []).append({
                     'media_id': o['id'], 'wav_path': fp,
+                    'media_name': o.get('name'), 'source_path': o.get('path'),
+                    'sound_id': pid, 'source_type': o.get('type'),
+                    'old_volume_offset': o.get('VolumeOffset'),
                     'lang': lang_from_path(fp) or '未识别语言',
                     'source_gain': o.get('VolumeOffset', 0) or 0})
         for sources in src_map.values():
@@ -627,154 +637,27 @@ class Pipeline:
     # ---------------- media 采集（per-language） ----------------
 
     def collect_medias(self, languages=None):
-        """采集每个 Sound 下所有 AudioFileSource media（按语言）。
-
-        与 collect_routing 的关键差异：
-          1. 不短路 —— 保留全部语言的 media（对象级只取第一个）
-          2. 只认 AudioFileSource —— children 里混着大量 SourcePlugin(Silence)
-             占位对象，它们 originalFilePath=None，不是音频文件
-          3. 携带 Sound.MakeUpGain，作为固定链计入公式
-        """
-        if not self.sounds:
-            raise WaapiError('请先读取选区')
-        ids = [s['id'] for s in self.sounds]
-        self.log('采集路由信息（含每语言 media）...')
-
-        r = self._call('ak.wwise.core.object.get', {
-            'from': {'id': ids},
-            'options': {'return': ['id', 'name', 'OutputBus', 'MakeUpGain',
-                                   'Volume', 'parent']}
-        })
-        info = {}
-        for o in (r or {}).get('return') or []:
-            ob = o.get('OutputBus')
-            info[o['id']] = {
-                'name': o.get('name'),
-                'bus_id': ob.get('id') if isinstance(ob, dict) else None,
-                'bus_name': ob.get('name') if isinstance(ob, dict) else None,
-                'volume': o.get('Volume', 0) or 0,
-                'makeup_gain': o.get('MakeUpGain', 0) or 0,
-                'parent_id': (o.get('parent') or {}).get('id')
-                             if isinstance(o.get('parent'), dict) else None,
-            }
-
-        from collections import Counter
-        for bn, cnt in Counter(v['bus_name'] for v in info.values()).most_common():
-            self.log('  %s: %d 条' % (bn, cnt))
-
-        self.log('采集 media（AudioFileSource，按语言）...')
-        r2 = self._call('ak.wwise.core.object.get', {
-            'from': {'id': ids},
-            'transform': [{'select': ['children']}],
-            'options': {'return': ['id', 'name', 'type', 'parent',
-                                   'originalFilePath', 'VolumeOffset']}
-        })
-        skipped_plugin = 0
+        """Use the same full routing calculation as shared-gain mode."""
+        self.collect_routing()
         medias = []
-        for o in (r2 or {}).get('return') or []:
-            p = o.get('parent') or {}
-            pid = p.get('id') if isinstance(p, dict) else None
-            if not pid or pid not in info:
-                continue
-            if o.get('type') != 'AudioFileSource':
-                skipped_plugin += 1
-                continue
-            if self._selected_media:
-                direct, expanded = self._selected_media
-                if pid not in expanded and o['id'] not in direct:
+        for row in self.rows:
+            for source in row.get('sources', []):
+                if self._selected_media:
+                    direct, expanded = self._selected_media
+                    if row['id'] not in expanded and source['media_id'] not in direct:
+                        continue
+                if languages is not None and source['lang'] not in languages:
                     continue
-            fp = o.get('originalFilePath')
-            if not fp:
-                skipped_plugin += 1
-                continue
-            lg = lang_from_path(fp)
-            if languages and lg not in languages:
-                continue
-            medias.append({
-                'media_id': o['id'],
-                'media_name': o.get('name'),
-                'sound_id': pid,
-                'sound_name': info[pid]['name'],
-                'lang': lg,
-                'wav_path': fp,
-                'old_volume_offset': o.get('VolumeOffset'),
-                'bus_id': info[pid]['bus_id'],
-                'bus_name': info[pid]['bus_name'],
-                'volume': info[pid]['volume'],
-                'makeup_gain': info[pid]['makeup_gain'],
-            })
-        if skipped_plugin:
-            self.log('  忽略 %d 个非 AudioFileSource 子对象（Silence 等占位）'
-                     % skipped_plugin)
-        for lg, n in Counter(m['lang'] for m in medias).most_common():
-            self.log('  %s: %d media' % (lg, n))
-        self.log('  合计 %d 个 media（来自 %d 个 Sound）'
-                 % (len(medias), len(set(m['sound_id'] for m in medias))))
+                medias.append(dict(source, sound_id=row['id'], sound_name=row['name'],
+                    id=source['media_id'], name=source.get('media_name') or row['name'],
+                    type='AudioFileSource', bus_id=row['bus_id'], bus_name=row['bus_name'],
+                    volume=row['volume'], makeup_gain=row['makeup_gain'],
+                    parent_chain_gain=row['parent_chain_gain'], bus_gain=row['bus_gain']))
         if not medias:
-            raise WaapiError('没有采集到任何 AudioFileSource，请检查选区')
-
-        # 父级链 / Bus 链增益（与对象级共用逻辑）
-        self.log('采集父级链增益 ...')
-        obj_gain, obj_parent = {}, {}
-        frontier = set(v['parent_id'] for v in info.values() if v['parent_id'])
-        visited = set()
-        while frontier:
-            visited.update(frontier)
-            r3 = self._call('ak.wwise.core.object.get', {
-                'from': {'id': list(frontier)},
-                'options': {'return': ['id', 'name', 'type', 'Volume',
-                                       'MakeUpGain', 'parent']}
-            })
-            frontier = set()
-            for o in (r3 or {}).get('return') or []:
-                obj_gain[o['id']] = ((o.get('Volume', 0) or 0)
-                                     + (o.get('MakeUpGain', 0) or 0))
-                p = o.get('parent')
-                obj_parent[o['id']] = p.get('id') if isinstance(p, dict) else None
-                if obj_parent[o['id']] and obj_parent[o['id']] not in visited:
-                    frontier.add(obj_parent[o['id']])
-
-        def pcg(sid):
-            total, cur, seen = 0.0, info[sid]['parent_id'], set()
-            while cur and cur not in seen:
-                seen.add(cur)
-                total += obj_gain.get(cur, 0.0)
-                cur = obj_parent.get(cur)
-            return total
-
-        self.log('采集 Bus 链增益 ...')
-        distinct = {}
-        for v in info.values():
-            if v['bus_id']:
-                distinct[v['bus_id']] = v['bus_name']
-        bus_gain_map = {}
-        for bid, bname in distinct.items():
-            gain, cur, seen = 0.0, bid, set()
-            while cur and cur not in seen:
-                seen.add(cur)
-                rb = self._call('ak.wwise.core.object.get', {
-                    'from': {'id': [cur]},
-                    'options': {'return': ['id', 'name', 'type', 'Volume', 'BusVolume',
-                                           'MakeUpGain', 'parent']}
-                })
-                ret = (rb or {}).get('return') or []
-                if not ret:
-                    break
-                b = ret[0]
-                gain += (b.get('Volume', 0) or 0) + (b.get('BusVolume', 0) or 0) + (b.get('MakeUpGain', 0) or 0)
-                if str(b.get('type', '')) in ('Bus', 'AuxBus'):
-                    p = b.get('parent')
-                    cur = p.get('id') if isinstance(p, dict) else None
-                else:
-                    break
-            bus_gain_map[bid] = {'name': bname, 'gain': gain}
-            self.log('  %s: 链增益 %+.1f dB' % (bname, gain))
-
-        for m in medias:
-            m['parent_chain_gain'] = round(pcg(m['sound_id']), 2)
-            m['bus_gain'] = bus_gain_map.get(m['bus_id'], {}).get('gain', 0.0)
-        self.medias = medias
-        return medias
+            raise WaapiError('没有找到所选语言的音频源，请检查选区与语言勾选')
+        self.medias = sorted(medias, key=lambda m: m['media_id'])
+        self.log('采集 %d 个语言音频源，使用完整静态路由计算 Output' % len(medias))
+        return self.medias
 
     # ---------------- 测量 ----------------
 
@@ -839,9 +722,12 @@ class Pipeline:
         self._validate_processing_scope()
         if metric not in LOUDNESS_METRICS:
             raise WaapiError('不支持的响度标准：' + str(metric))
+        if languages is not None and not languages:
+            raise WaapiError('未勾选处理语言，请选择语音基准语言后重新测量')
         self.loudness_metric = metric
         self.measurement_languages = tuple(sorted(set(languages))) if languages else None
-        source = self.medias if self.mode == 'perlang' else self.rows
+        source = ([m for m in self.medias if self.measurement_languages is None or
+                   m['lang'] in self.measurement_languages] if self.mode == 'perlang' else self.rows)
         if not source:
             raise WaapiError('请先读取选区与路由')
         if not self.ffmpeg or not os.path.isfile(self.ffmpeg):
@@ -899,6 +785,7 @@ class Pipeline:
                            measured_source_count=len(sources),
                            language_excluded=bool(row.get('sources', [row])) and not sources)
                 row.pop('representative_source_id', None)
+                row.pop('source_measurements', None)
                 row.pop('lang', None)
                 valid = [s for s in sources if out.get(s.get('media_id', s.get('id'))) is not None]
                 # Every source in the requested languages must be measurable.
@@ -914,6 +801,10 @@ class Pipeline:
                                    for s in valid if peaks.get(s.get('media_id', s.get('id'))) is not None]
                 object_peaks[row['id']] = (max(effective_peaks) - row['source_gain']) if effective_peaks else None
                 object_meta[row['id']] = meta[key]
+                row['source_measurements'] = [
+                    dict(media_id=s.get('media_id', s.get('id')), lang=self._source_language(s),
+                         src_lufs=out[s.get('media_id', s.get('id'))],
+                         source_gain=s.get('source_gain', 0)) for s in valid]
             out, peaks, meta = object_out, object_peaks, object_meta
         self.loudness, self.peaks, self.meta = out, peaks, meta
         if failed:
@@ -949,9 +840,15 @@ class Pipeline:
         if any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in targets.values()):
             raise WaapiError('目标响度必须是有限数字')
         self.reduce_only = bool(reduce_only)
+        self.peak_guard = bool(peak_guard)
         self.unchanged = []
         if self.mode == 'perlang':
-            return self._make_plan_perlang(targets, clamp, peak_guard)
+            if not targets or any(v >= 0 for v in targets.values()):
+                raise WaapiError('请为勾选的语言填写负数目标响度')
+            self.language_targets = dict(targets)
+            result = self._make_plan_perlang(targets, clamp, peak_guard)
+            self._stamp_processing_scope()
+            return result
         if self.music_write_level != 'track':
             result = self._make_music_owner_plan(targets, clamp, peak_guard)
             self._stamp_processing_scope()
@@ -982,9 +879,10 @@ class Pipeline:
             note = '增益已限制为 %+.1f dB' % limited if limited != new_mg else None
             new_mg = limited
             tp = self.peaks.get(row['id'])
+            guard_limited = False
             if peak_guard and tp is not None and tp + fixed + new_mg > 0:
                 new_mg = math.floor((-tp - fixed) * 10) / 10
-                note = '削波护栏已降低增益'
+                guard_limited = True
             if self.reduce_only:
                 new_mg = min(new_mg, old)
                 if new_mg >= old:
@@ -992,6 +890,21 @@ class Pipeline:
                     skipped.append((row['name'], self._keep(row, src_m, current, target, why)))
                     continue
             out_after = src_m + fixed + new_mg
+            estimated_peak = round(tp + fixed + new_mg, 3) if tp is not None else None
+            if guard_limited:
+                note = '真峰值限制：比目标低 %.2f dB（预计 %.2f %s）' % (
+                    max(0, target - out_after), out_after, LOUDNESS_METRICS[self.loudness_metric])
+                clipped.append(row['name'])
+            elif not peak_guard and estimated_peak is not None and estimated_peak > 0:
+                message = '目标优先；预计真峰值 %+.1f dBTP，请检查最终输出' % estimated_peak
+                note = (note + '；' if note else '') + message
+            language_outputs = [dict(s,
+                current_output_lufs=round(s['src_lufs'] + fixed - row.get('source_gain', 0) + s['source_gain'] + old, 3),
+                output_lufs=round(s['src_lufs'] + fixed - row.get('source_gain', 0) + s['source_gain'] + new_mg, 3))
+                for s in row.get('source_measurements', [])]
+            if len({s['lang'] for s in language_outputs}) > 1:
+                reference = '以 %s 最响版本为基准；其他语言可能低于目标' % row.get('lang', '')
+                note = (note + '；' if note else '') + reference
             plan.append({
                 **row,
                 **self._loudness_fields(src_m, current, out_after),
@@ -999,6 +912,10 @@ class Pipeline:
                 'target': target,
                 'new_makeup_gain': new_mg,
                 'music_write_level': self.music_write_level,
+                'language_outputs': language_outputs,
+                'estimated_output_true_peak': estimated_peak,
+                'peak_guard_limited': guard_limited,
+                'target_gap_db': round(out_after - target, 3),
                 'note': note,
             })
         self.plan, self.skipped, self.clipped = plan, skipped, clipped
@@ -1010,6 +927,11 @@ class Pipeline:
         for row in self.plan:
             row['processing_kind'] = self.processing_kind
             row['reduce_only'] = self.reduce_only
+            row['peak_guard'] = self.peak_guard
+            row['write_mode'] = self.mode
+            row['measurement_languages'] = self.measurement_languages
+            if self.mode == 'perlang':
+                row['language_targets'] = dict(self.language_targets)
 
     @staticmethod
     def _scope_snapshot(rows):
@@ -1095,19 +1017,19 @@ class Pipeline:
         return plan
 
     def _make_plan_perlang(self, targets, clamp, peak_guard):
-        """per-language：写每个 media 的 VolumeOffset。
-
-        公式（Sound.MakeUpGain 视为固定链，计入但���改写）：
-          新 VolumeOffset = Bus目标 − 源MaxM − Sound.Volume − Sound.MakeUpGain
-                            − 父级链增益 − Bus链增益
-        """
+        """Solve each language Make-Up Gain; shared Sound gain stays fixed."""
         plan, skipped, clipped = [], [], []
         for m in self.medias:
-            target = targets.get(m['bus_name'])
+            if self.measurement_languages is not None and m['lang'] not in self.measurement_languages:
+                continue
+            target = targets.get(m['lang'])
             src_m = self.loudness.get(m['media_id'])
             tag = '%s[%s]' % (m['sound_name'], m['lang'])
+            if m['lang'] == '未识别语言':
+                skipped.append((tag, '无法确认语言，请检查音频源 Originals 路径后重新读取'))
+                continue
             if target is None:
-                skipped.append((tag, "Bus '%s' 未定义目标" % m['bus_name']))
+                skipped.append((tag, "语言 '%s' 未定义目标" % m['lang']))
                 continue
             if src_m is None:
                 mm = self.meta.get(m['media_id']) or {}
@@ -1123,10 +1045,10 @@ class Pipeline:
             fixed_chain = (m['volume'] + m['makeup_gain']
                            + m['parent_chain_gain'] + m['bus_gain'])
             old = m.get('old_volume_offset')
-            if self.reduce_only and (not isinstance(old, (int, float)) or not math.isfinite(old)):
-                skipped.append((tag, '无法读取当前源增益，不能判断 Output 是否超标'))
+            if type(old) not in (int, float) or not math.isfinite(old):
+                skipped.append((tag, '无法读取当前语言 Make-Up Gain，请重新读取选区'))
                 continue
-            current = src_m + fixed_chain + (old or 0)
+            current = src_m + fixed_chain + old
             if self.reduce_only and current <= target + 1e-6:
                 why = '保持不变：当前 Output %.2f %s ≤ 目标 %.2f' % (
                     current, LOUDNESS_METRICS[self.loudness_metric], target)
@@ -1144,10 +1066,12 @@ class Pipeline:
                 new_vo = clamped
 
             tp = self.peaks.get(m['media_id'])
+            guard_limited = False
             if peak_guard and tp is not None:
                 est = tp + fixed_chain + new_vo
                 if est > 0.0:
                     capped = math.floor((new_vo - est) * 1000) / 1000
+                    guard_limited = True
                     clipped.append((tag, tp, new_vo, est, capped))
                     extra = '预计峰值 %+.2f dBTP 超 0，已降为 %+.1f' % (est, capped)
                     note = (note + '; ' + extra) if note else extra
@@ -1170,6 +1094,17 @@ class Pipeline:
                 note = (note + '; ' + pn) if note else pn
 
             out_after = src_m + fixed_chain + new_vo
+            estimated_peak = round(tp + fixed_chain + new_vo, 3) if tp is not None else None
+            if guard_limited:
+                note = '真峰值限制：比目标低 %.2f dB（预计 %.2f %s）' % (
+                    max(0, target - out_after), out_after, LOUDNESS_METRICS[self.loudness_metric])
+            elif estimated_peak is not None and not peak_guard and estimated_peak > 0:
+                extra = '目标优先；预计真峰值 %+.1f dBTP，请检查最终输出' % estimated_peak
+                note = (note + '；' if note else '') + extra
+            if abs(new_vo - old) <= .0001:
+                why = '保持不变：已达到目标或无需调整'
+                skipped.append((tag, self._keep(m, src_m, current, target, why)))
+                continue
             plan.append({
                 **m,
                 **self._loudness_fields(src_m, current, out_after),
@@ -1177,6 +1112,9 @@ class Pipeline:
                 'target': target,
                 'new_volume_offset': new_vo,
                 'desired_volume_offset': round(want, 3),
+                'estimated_output_true_peak': estimated_peak,
+                'peak_guard_limited': guard_limited,
+                'target_gap_db': round(out_after - target, 3),
                 'note': note,
                 'padded': bool(mm.get('padded')),
                 'pad_bias': mm.get('pad_bias'),
@@ -1192,19 +1130,24 @@ class Pipeline:
 
     def apply(self):
         self._validate_processing_scope()
-        if self.mode == 'perlang':
-            raise WaapiError('响度调整只允许写入 Sound 或所选音乐层级的 Make-Up Gain；请重新读取选区并测量。')
         if not self.plan:
             raise WaapiError('没有可写入的计划')
 
         planned = list(self.plan)
+        if any(p.get('write_mode', 'object') != self.mode or
+               p.get('metric') != self.loudness_metric for p in planned):
+            raise WaapiError('增益调整方式或响度标准已更改，请重新读取选区并测量')
         if any(p.get('processing_kind', 'all') != self.processing_kind or
                p.get('reduce_only', self.reduce_only) != self.reduce_only for p in planned):
             raise WaapiError('处理类型或增益规则已更改，请重新读取选区并测量')
+        if any(p.get('peak_guard', self.peak_guard) != self.peak_guard for p in planned):
+            raise WaapiError('真峰值限制已更改，请重新测量预览')
         if any(p.get('measurement_languages') != self.measurement_languages for p in planned):
             raise WaapiError('处理语言已更改，请重新测量预览')
         if any(p.get('music_write_level', 'track') != self.music_write_level for p in planned):
             raise WaapiError('音乐写入层级已更改，请重新读取选区并测量')
+        if self.mode == 'perlang':
+            return self._apply_perlang()
         fresh_rows = self.collect_routing()
         fresh = {r['id']: r for r in fresh_rows}
         fields = ('wav_path', 'source_gain', 'sources', 'bus_id', 'volume',
@@ -1227,7 +1170,23 @@ class Pipeline:
              'new': p['new_makeup_gain']} for p in planned], 'MakeUpGain')
 
     def _apply_perlang(self):
-        raise WaapiError('音频源增益写入已禁用；请使用 Sound 或所选音乐层级的 Make-Up Gain。')
+        planned = list(self.plan)
+        if any(p.get('language_targets') != self.language_targets for p in planned):
+            raise WaapiError('语言目标已更改，请重新测量预览')
+        fresh = {m['media_id']: m for m in self.collect_medias()}
+        fields = ('media_id', 'source_type', 'source_path', 'sound_id', 'lang', 'wav_path',
+                  'old_volume_offset', 'makeup_gain', 'volume', 'parent_chain_gain',
+                  'bus_id', 'bus_gain')
+        for p in planned:
+            row = fresh.get(p['media_id'])
+            if row is None or any(row.get(k) != p.get(k) for k in fields):
+                raise WaapiError('预览后语言音频源、Make-Up Gain 或路由发生变化，请重新测量预览')
+        return self._write_verified([
+            dict(id=p['media_id'], name=p['name'], old=p['old_volume_offset'],
+                 new=p['new_volume_offset'], language=p['lang'], sound_id=p['sound_id'],
+                 sound_name=p['sound_name'], target=p['target'], metric=p['metric'],
+                 current_output_lufs=p['current_output_lufs'], output_lufs=p['output_lufs'])
+            for p in planned], 'VolumeOffset')
 
     def collect_play_actions(self):
         if not self.sounds:
@@ -1308,8 +1267,8 @@ class Pipeline:
 
     def _write_verified(self, entries, prop=None):
         entries = [dict(e, prop=prop or e['prop']) for e in entries]
-        if any(e['prop'] == 'VolumeOffset' for e in entries):
-            raise WaapiError('音频源增益写入已禁用；响度调整只写对象 Make-Up Gain。')
+        if any(e['prop'] == 'VolumeOffset' for e in entries) and self.mode != 'perlang':
+            raise WaapiError('语言 Make-Up Gain 仅允许在各语言独立调整模式写入')
         def key(e):
             return e['id'] + ':' + e['prop']
         def read():
@@ -1323,7 +1282,10 @@ class Pipeline:
         before = read()
         for e in entries:
             old = before.get(key(e))
-            if old is None or e['old'] is None or abs(old - e['old']) > 0.0001:
+            if (type(old) not in (int, float) or type(e['old']) not in (int, float) or
+                    type(e['new']) not in (int, float) or
+                    not all(math.isfinite(v) for v in (old, e['old'], e['new'])) or
+                    abs(old - e['old']) > 0.0001):
                 raise WaapiError('预览后属性发生变化或读取不完整，请重新预览：' + str(e['name']))
         state = {'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'mode': self.mode,
                  'count': len(entries), 'entries': entries}
@@ -1376,6 +1338,7 @@ class Pipeline:
                 changed.append(dict(entry, old=old, new=actual, requested_new=entry['new'],
                                     verified=abs(actual - entry['new']) <= .0001))
         report = dict(schema_version=1, time=write_time, status=status,
+                      mode=self.mode, language_targets=dict(self.language_targets),
                       music_write_level=self.music_write_level, metric=self.loudness_metric,
                       changed_entries=changed, events=[], unmatched_entries=list(changed),
                       unconfirmed_entries=[e for e in entries if after is None or
