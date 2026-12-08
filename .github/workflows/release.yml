@@ -47,6 +47,11 @@ jobs:
         env:
           WWISE_UI_LAYOUT_TESTS: '1'
         run: python source/test_languages.py
+      - name: Verify bounded write previews and voice reference
+        env:
+          WWISE_UI_LAYOUT_TESTS: '1'
+        working-directory: source
+        run: python -m unittest test_change_preview test_voice_reference test_write_regression test_language_gain -v
       - name: Acquire ffmpeg
         shell: pwsh
         run: |
