@@ -213,18 +213,18 @@ class App:
         self.btn_feedback = self.aux_menu.add_command(self.help_menu, '意见反馈', self.on_feedback)
         title = ttk.Frame(header)
         title.grid(row=1, column=0, sticky='w')
-        from PIL import Image, ImageTk
-        avatar_path = updater.bundled_path('assets/avatar.png')
-        avatar_image = Image.open(avatar_path).convert('RGB')
         avatar_size = max(64, round(self.root.winfo_fpixels('1i') * 2 / 3))
-        self.avatar_image = ImageTk.PhotoImage(avatar_image.resize((avatar_size, avatar_size), Image.Resampling.LANCZOS), master=self.root)
+        # Pre-rendered assets preserve smooth DPI scaling without shipping image codecs.
+        sizes = (64, 80, 96, 112, 128, 160, 192, 256, 384)
+        avatar_size = min(sizes, key=lambda size: abs(size - avatar_size))
+        self.avatar_image = tk.PhotoImage(file=str(updater.bundled_path('assets/avatar-%d.png' % avatar_size)), master=self.root)
         self.avatar_label = ttk.Label(title, image=self.avatar_image, padding=0)
         self.avatar_label.pack(side='left')
         identity_text = ttk.Frame(title)
         identity_text.pack(side='left', padx=(12, 0))
         ttk.Label(identity_text, text='v%s' % self.update_info['version'], style='Section.TLabel').pack(anchor='w')
         ttk.Label(identity_text, text='批量测量、核对预览，再写入工程', style='Hint.TLabel').pack(anchor='w', pady=(4, 0))
-        self.window_icon = ImageTk.PhotoImage(avatar_image.resize((64, 64), Image.Resampling.LANCZOS), master=self.root)
+        self.window_icon = tk.PhotoImage(file=str(updater.bundled_path('assets/avatar-64.png')), master=self.root)
         self.root.iconphoto(True, self.window_icon)
         connection = ttk.Frame(header)
         connection.grid(row=1, column=1, sticky='e', padx=(16, 0))
@@ -1320,8 +1320,14 @@ class App:
             self.step_var.set('在 Wwise 中选好对象，再点击「读取选区」。' if self.pipe and self.pipe.client else '先连接 Wwise，再读取选区。')
 
     def _append_log(self, msg):
+        self._append_logs([msg])
+
+    def _append_logs(self, messages):
+        if not messages:
+            return
         self.txt.configure(state='normal')
-        self.txt.insert('end', '[%s] %s\n' % (time.strftime('%H:%M:%S'), msg))
+        stamp = time.strftime('%H:%M:%S')
+        self.txt.insert('end', ''.join('[%s] %s\n' % (stamp, msg) for msg in messages))
         self.txt.see('end')
         self.txt.configure(state='disabled')
 
@@ -1337,24 +1343,57 @@ class App:
         从此永久僵死（日志仍在追加但界面再不刷新）。
         所以每条消息单独 try/except，且 self.root.after 放在 finally 里。
         """
+        logs, progress = [], None
+        def report_error():
+            try:
+                self._append_log('UI 更新异常：%s'
+                                 % traceback.format_exc(limit=1).strip())
+            except Exception:
+                pass
+        def flush():
+            nonlocal progress
+            # Clear pending messages before touching widgets: one damaged widget
+            # must never suppress the control message already removed from q.
+            pending_logs, pending_progress = list(logs), progress
+            logs.clear()
+            progress = None
+            if pending_logs:
+                try:
+                    self._append_logs(pending_logs)
+                except Exception:
+                    report_error()
+            if pending_progress is not None:
+                try:
+                    self._handle_msg(pending_progress)
+                except Exception:
+                    report_error()
+        deadline = time.perf_counter() + .008
+        processed = 0
         try:
-            while True:
+            while processed < 512 and time.perf_counter() < deadline:
                 try:
                     item = self.q.get_nowait()
                 except queue.Empty:
                     break
                 try:
-                    self._handle_msg(item)
+                    processed += 1
+                    if item[0] == 'log':
+                        logs.append(item[1])
+                    elif item[0] == 'progress':
+                        progress = item
+                    else:
+                        flush()
+                        self._handle_msg(item)
                 except Exception:
                     # 单条消息失败只记日志，不影响后续消息与 UI 刷新
-                    try:
-                        self._append_log('UI 更新异常：%s'
-                                         % traceback.format_exc(limit=1).strip())
-                    except Exception:
-                        pass
+                    report_error()
         finally:
             try:
-                self.root.after(100, self._poll_queue)
+                flush()
+            except Exception:
+                pass
+            try:
+                self.root.after(1 if not self.q.empty() else 16, self._poll_queue)
             except Exception:
                 pass
 
@@ -1799,6 +1838,9 @@ class App:
                 self.pipe.music_write_level = music_level
                 if mode == 'perlang':
                     self.pipe.collect_medias(languages=languages)
+                else:
+                    # Only file analysis is cached; every preview uses fresh Wwise routing.
+                    self.pipe.collect_routing()
                 self.pipe.measure(pad_short=pad, metric=metric, languages=languages)
                 self.pipe.make_plan(targets, peak_guard=guard, reduce_only=reduce_only)
 

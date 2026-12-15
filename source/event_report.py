@@ -123,6 +123,9 @@ def collect_events(call, report):
         for oid in affected:
             event_links[event_id][oid][aid] = action.get('path') or action.get('name') or aid
     event_objects = query(event_links) if event_links else {}
+    entries_by_id = defaultdict(list)
+    for entry in entries:
+        entries_by_id[entry['id']].append(entry)
     events, associated = [], set()
     for eid, links in event_links.items():
         obj = event_objects[eid]
@@ -132,7 +135,7 @@ def collect_events(call, report):
         for oid in sorted(links):
             associated.add(oid)
             affected.extend(dict(entry, action_paths=sorted(links[oid].values()))
-                            for entry in entries if entry['id'] == oid)
+                            for entry in entries_by_id[oid])
         events.append(dict(id=eid, name=obj.get('name', eid), path=obj.get('path', ''),
                            object_count=len(links), changes=affected))
     report['events'] = sorted(events, key=lambda event: (event['name'].casefold(), event['path'], event['id']))
@@ -169,9 +172,11 @@ def export_xlsx(report, path):
         value = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', str(value))
         return value if len(value) <= 32767 else value[:32735] + '…完整记录见 JSON 写入记录'
 
+    row_counts = defaultdict(int)
     def append(sheet, values):
         sheet.append(values)
-        for cell in sheet[sheet.max_row]:
+        row_counts[sheet] += 1
+        for cell in sheet[row_counts[sheet]]:
             if isinstance(cell.value, str):
                 cell.value = text(cell.value)
                 cell.data_type = 's'  # Event names such as '=Music' remain literal text.
@@ -225,15 +230,18 @@ def export_xlsx(report, path):
                               old, new, new - old, '回读一致' if entry.get('verified') else '与计划不匹配', entry.get('path', ''),
                               entry.get('language', ''), entry.get('target'), entry.get('output_lufs'),
                               {'momentary': 'Max LUFS-M', 'integrated': 'LUFS-I'}.get(entry.get('metric'), '')])
+    body_font = Font(name='Microsoft YaHei', size=10, color='202B3B')
+    body_alignment = Alignment(vertical='top', wrap_text=True)
+    alternate_fill = PatternFill('solid', fgColor='F3F5F8')
     for sheet in workbook:
         sheet.auto_filter.ref = 'A6:%s%d' % (get_column_letter(sheet.max_column), sheet.max_row)
         for row in sheet.iter_rows(min_row=7):
             lines = 1
             for cell in row:
-                cell.font = Font(name='Microsoft YaHei', size=10, color='202B3B')
-                cell.alignment = Alignment(vertical='top', wrap_text=True)
+                cell.font = body_font
+                cell.alignment = body_alignment
                 if cell.row % 2 == 0:
-                    cell.fill = PatternFill('solid', fgColor='F3F5F8')
+                    cell.fill = alternate_fill
                 if isinstance(cell.value, (int, float)):
                     cell.number_format = '0.000' if sheet is details_sheet and cell.column in (6, 7, 8, 12, 13) else '#,##0'
                 if isinstance(cell.value, str):

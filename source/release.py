@@ -7,7 +7,7 @@ import zipfile
 from updater import APP_ID, EXE_NAME, LEGACY_EXE_NAME, PACKAGE_MANIFEST, file_hash, version_tuple
 
 
-def create_release(build, output, version, notes='', bootstrap=False):
+def create_release(build, output, version, notes='', bootstrap=False, max_installed_mb=50.0):
     build, output = Path(build).resolve(), Path(output).resolve()
     version_tuple(version)
     version = version.lstrip('v')
@@ -22,6 +22,8 @@ def create_release(build, output, version, notes='', bootstrap=False):
                 'executable': EXE_NAME,
                 'files': {path.relative_to(build).as_posix(): file_hash(path) for path in files}}
     (build / PACKAGE_MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    from build import verify_build_size
+    verify_build_size(build, max_installed_mb)
     # Detect accidental user-state contamination before any distributable is written.
     for path in files:
         if path.is_symlink():
@@ -56,9 +58,12 @@ def main():
     parser.add_argument('--version', required=True)
     parser.add_argument('--notes-file')
     parser.add_argument('--bootstrap', action='store_true', help='创建尚未预设仓库的一次性初始安装包')
+    parser.add_argument('--max-installed-mb', type=float, default=50.0,
+                        help='最终完整安装目录大小上限（含发布清单），0 表示仅报告')
     options = parser.parse_args()
     notes = Path(options.notes_file).read_text(encoding='utf-8') if options.notes_file else ''
-    for path in create_release(options.build, options.output, options.version, notes, options.bootstrap):
+    for path in create_release(options.build, options.output, options.version, notes, options.bootstrap,
+                               options.max_installed_mb):
         print(path)
 
 

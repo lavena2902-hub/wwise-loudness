@@ -16,6 +16,8 @@ import sys
 import threading
 import time
 import event_report
+import audio_cache
+from object_resolver import query_objects, resolve_audio, IDENTITY_FIELDS
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 CALL_TIMEOUT = 60          # 单次 WAAPI 调用的线程超时（秒）
@@ -89,11 +91,14 @@ def lang_from_path(fp):
 
 # ---- ffmpeg 输出解析小工具 ----
 
+_NUMBER = r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?'
+
+
 def _parse_m_frames(stderr):
     """从 ebur128 逐帧输出提取 M: 值，过滤 < -70 的静音帧。"""
     vals = []
     for line in (stderr or '').split('\n'):
-        m = re.search(r'lavfi\.r128\.M=([-\d.]+)', line)
+        m = re.search(r'lavfi\.r128\.M=(' + _NUMBER + r')(?=\s|$)', line)
         if m:
             v = float(m.group(1))
             if v > -70:
@@ -114,9 +119,9 @@ def _parse_duration(stderr):
 
 def _parse_integrated(stderr):
     """读取全文件最终的门控综合响度，优先使用三位小数的元数据。"""
-    values = re.findall(r'lavfi\.r128\.I=([-+\d.eE]+)', stderr or '')
+    values = re.findall(r'lavfi\.r128\.I=(' + _NUMBER + r')(?=\s|$)', stderr or '')
     if not values:
-        values = re.findall(r'^\s*I:\s*([-+\d.eE]+)\s+LUFS',
+        values = re.findall(r'^\s*I:\s*(' + _NUMBER + r')\s+LUFS',
                             stderr or '', re.M)
     if not values:
         return None
@@ -141,14 +146,14 @@ def _parse_true_peak(stderr):
             continue
         if not in_summary:
             continue
-        mm = re.match(r'\s*Peak:\s*([-\d.]+)', line)
+        mm = re.match(r'\s*Peak:\s*(' + _NUMBER + r')(?=\s|$)', line)
         if mm:
             v = float(mm.group(1))
             if v > -120:
                 pk = v if pk is None else max(pk, v)
     if pk is None:
         for line in (stderr or '').split('\n'):
-            mm = re.search(r'(?<![A-Za-z])Peak:\s*([-\d.]+)', line)
+            mm = re.search(r'(?<![A-Za-z])Peak:\s*(' + _NUMBER + r')(?=\s|$)', line)
             if mm:
                 v = float(mm.group(1))
                 if v > -120:
@@ -194,6 +199,9 @@ class Pipeline:
         self.reduce_only = False
         self.unchanged = []
         self._selected_media = None
+        self._audio_cache = None
+        self._measured_files = {}
+        self.measurement_stats = {}
         self.undo_file = os.path.join(_base_dir(), 'undo_state.json')
         self.last_write_report = event_report.load_report(os.path.join(_base_dir(), 'last_write_report.json'))
 
@@ -227,6 +235,9 @@ class Pipeline:
             except Exception:
                 pass
             self.client = None
+        if self._audio_cache is not None:
+            self._audio_cache.close()
+            self._audio_cache = None
 
     def _call(self, uri, args=None):
         """带线程超时的 WAAPI 调用。WAAPI 对悬挂连接敏感，必须防���死。"""
@@ -257,79 +268,16 @@ class Pipeline:
             raise WaapiError('WAAPI 错误（%s）：%s' % (uri, msg))
         return box.get('val')
 
+    def _get_objects(self, ids, fields, selection=None):
+        try:
+            return query_objects(self._call, ids, fields, selection)
+        except ValueError as exc:
+            raise WaapiError(str(exc)) from exc
+
     def _sounds_from_selected(self, sid):
-        """从单个选中对象解析出它实际影响的 Sound 列表。
-
-        支持四种选区形态（实测 Wwise 2022.1.3）：
-          1) 选中 Sound 本身
-          2) 选中 Folder / ActorMixer 等容器 —— 用 descendants 枚举
-          3) 选中 Event —— Event 的 descendant 只有 Action，
-             **Action 的 Sound 在 Target 里，不在 descendants 里**，必须
-             用 references 查 'target' 才能拿到
-          4) 选中 WorkUnit / 多层混合 —— 以上都试一遍再合并
-
-        原 v3 只做了 2)，导致「选 Event 时读到 0 个 Sound」。
-        """
-        picked = []
-
-        # 自身是否 Sound
-        own = self._call('ak.wwise.core.object.get', {
-            'from': {'id': [sid]},
-            'options': {'return': ['id', 'name', 'type']}
-        })
-        own_ret = (own or {}).get('return') or []
-        own_type = own_ret[0].get('type') if own_ret else None
-        if own_type in AUDIO_TYPES:
-            picked.append(own_ret[0])
-
-        # 后代里的 Sound（容器场景）
-        desc = self._call('ak.wwise.core.object.get', {
-            'from': {'id': [sid]},
-            'transform': [{'select': ['descendants']}],
-            'options': {'return': ['id', 'name', 'type']}
-        })
-        desc_ret = (desc or {}).get('return') or []
-        picked.extend([o for o in desc_ret if o.get('type') in AUDIO_TYPES])
-
-        # Event -> Action -> Target 链路。
-        # 实测 2022.1.3：Action 的 Sound 目标用 object.get 的 **'target' 属性**
-        # 直接读最可靠（返回 {"id":..., "name":...}）。
-        # 注意 transform 的枚举是 'referencesTo'（不是 'references'），
-        # 而 descendants 取不到 target —— target 是引用不是子对象。
-        if own_type in ('Event', 'Action') or any(
-                o.get('type') == 'Action' for o in desc_ret):
-            action_ids = [o['id'] for o in desc_ret if o.get('type') == 'Action']
-            if own_type == 'Action':
-                action_ids.append(sid)
-            for aid in action_ids:
-                ref = self._call('ak.wwise.core.object.get', {
-                    'from': {'id': [aid]},
-                    'options': {'return': ['id', 'name', 'type', 'target']}
-                })
-                for a in (ref or {}).get('return') or []:
-                    tgt = a.get('target')
-                    if not isinstance(tgt, dict) or not tgt.get('id'):
-                        continue
-                    tid = tgt['id']
-                    # 先查 target 自身类型
-                    tobj = self._call('ak.wwise.core.object.get', {
-                        'from': {'id': [tid]},
-                        'options': {'return': ['id', 'name', 'type']}
-                    })
-                    tret = (tobj or {}).get('return') or []
-                    ttype = tret[0].get('type') if tret else None
-                    if ttype in AUDIO_TYPES:
-                        picked.append(tret[0])
-                    elif ttype:
-                        # Target 也可能是容器，继续往下展开
-                        sub = self._call('ak.wwise.core.object.get', {
-                            'from': {'id': [tid]},
-                            'transform': [{'select': ['descendants']}],
-                            'options': {'return': ['id', 'name', 'type']}
-                        })
-                        picked.extend([o for o in (sub or {}).get('return') or []
-                                       if o.get('type') in AUDIO_TYPES])
-        return picked
+        """Compatibility entry point; full selection resolves all roots in batches."""
+        own = self._get_objects([sid], IDENTITY_FIELDS)
+        return resolve_audio(self._get_objects, own, AUDIO_TYPES)
 
     # ---------------- 读取选区 ----------------
 
@@ -346,27 +294,21 @@ class Pipeline:
         sel_ids = [o['id'] for o in items if isinstance(o, dict) and o.get('id')]
         self.log('选中 %d 个对象，解析 Sound / Music Track ...' % len(items))
 
-        sounds = []
-        self._selected_objects = []
-        direct_sources = set()
-        expanded_owners = set()
-        for i, sid in enumerate(sel_ids):
-            identity = self._call('ak.wwise.core.object.get', {
-                'from': {'id': [sid]},
-                'options': {'return': ['id', 'name', 'type', 'parent']}})
-            obj = ((identity or {}).get('return') or [{}])[0]
-            self._selected_objects.append(obj)
-            if obj.get('type') == 'AudioFileSource':
-                parent_id = (obj.get('parent') or {}).get('id')
-                if parent_id:
-                    owners = self._sounds_from_selected(parent_id)
-                    sounds.extend(owners)
-                    direct_sources.add(sid)
-            else:
-                owners = self._sounds_from_selected(sid)
-                sounds.extend(owners)
-                expanded_owners.update(o['id'] for o in owners)
-            self.progress(i + 1, len(sel_ids), '读取选中对象')
+        identities = self._get_objects(sel_ids, IDENTITY_FIELDS)
+        by_id = {obj['id']: obj for obj in identities}
+        self._selected_objects = [by_id[sid] for sid in sel_ids if sid in by_id]
+        direct_sources = {obj['id'] for obj in self._selected_objects
+                          if obj.get('type') == 'AudioFileSource'}
+        expanded = resolve_audio(self._get_objects,
+            [obj for obj in self._selected_objects if obj.get('type') != 'AudioFileSource'],
+            AUDIO_TYPES)
+        expanded_owners = {obj['id'] for obj in expanded}
+        parents = [(obj.get('parent') or {}).get('id') for obj in self._selected_objects
+                   if obj.get('type') == 'AudioFileSource' and isinstance(obj.get('parent'), dict)]
+        direct_owners = resolve_audio(self._get_objects,
+            self._get_objects(parents, IDENTITY_FIELDS) if parents else [], AUDIO_TYPES)
+        sounds = expanded + direct_owners
+        self.progress(len(sel_ids), len(sel_ids), '读取选中对象')
         self._selected_media = (direct_sources, expanded_owners) if direct_sources else None
 
         seen = set()
@@ -423,13 +365,9 @@ class Pipeline:
             return list(self.sounds), {}, []
         ids = [s['id'] for s in tracks]
         fields = ['id', 'name', 'type', 'path', 'parent', 'MakeUpGain']
-        own = self._call('ak.wwise.core.object.get', {
-            'from': {'id': ids}, 'options': {'return': fields}})
-        ancestors = self._call('ak.wwise.core.object.get', {
-            'from': {'id': ids}, 'transform': [{'select': ['ancestors']}],
-            'options': {'return': fields}})
-        graph = {o['id']: o for o in (own or {}).get('return', [])
-                 + (ancestors or {}).get('return', [])}
+        own = self._get_objects(ids, fields)
+        ancestors = self._get_objects(ids, fields, 'ancestors')
+        graph = {o['id']: o for o in own + ancestors}
         def chain(oid):
             seen = set()
             while oid and oid not in seen:
@@ -461,10 +399,7 @@ class Pipeline:
         audio = {s['id']: s for s in self.sounds if s.get('type') != 'MusicTrack'}
         owners = {}
         if roots:
-            result = self._call('ak.wwise.core.object.get', {
-                'from': {'id': list(roots)}, 'transform': [{'select': ['descendants']}],
-                'options': {'return': ['id', 'name', 'type', 'parent']}})
-            descendants = (result or {}).get('return', [])
+            descendants = self._get_objects(list(roots), ['id', 'name', 'type', 'parent'], 'descendants')
             graph.update({o['id']: {**graph.get(o['id'], {}), **o} for o in descendants})
             for obj in descendants:
                 if obj.get('type') != 'MusicTrack':
@@ -489,13 +424,11 @@ class Pipeline:
         ids = [s['id'] for s in audio]
         self.log('采集路由信息（OutputBus / Volume / 源文件路径）...')
 
-        r = self._call('ak.wwise.core.object.get', {
-            'from': {'id': ids},
-            'options': {'return': ['id', 'name', 'OutputBus', 'MakeUpGain',
-                                   'Volume', 'parent']}
-        })
+        objects = self._get_objects(ids, ['id', 'name', 'OutputBus', 'MakeUpGain',
+                                          'Volume', 'parent'])
+        types_by_id = {obj['id']: obj.get('type') for obj in audio}
         info = {}
-        for o in (r or {}).get('return') or []:
+        for o in objects:
             ob = o.get('OutputBus')
             info[o['id']] = {
                 'name': o.get('name'),
@@ -503,7 +436,7 @@ class Pipeline:
                 'bus_name': ob.get('name') if isinstance(ob, dict) else None,
                 'volume': o.get('Volume', 0) or 0,
                 'makeup_gain': o.get('MakeUpGain', 0) or 0,
-                'type': next((s.get('type') for s in audio if s['id'] == o['id']), None),
+                'type': types_by_id.get(o['id']),
                 'parent_id': (o.get('parent') or {}).get('id')
                              if isinstance(o.get('parent'), dict) else None,
             }
@@ -512,14 +445,10 @@ class Pipeline:
         for bn, cnt in Counter(v['bus_name'] for v in info.values()).most_common():
             self.log('  %s: %d 条' % (bn, cnt))
 
-        r2 = self._call('ak.wwise.core.object.get', {
-            'from': {'id': ids},
-            'transform': [{'select': ['children']}],
-            'options': {'return': ['id', 'name', 'type', 'parent',
-                                   'path', 'originalFilePath', 'VolumeOffset']}
-        })
+        children = self._get_objects(ids, ['id', 'name', 'type', 'parent',
+            'path', 'originalFilePath', 'VolumeOffset'], 'children')
         src_map = {}
-        for o in (r2 or {}).get('return') or []:
+        for o in children:
             p = o.get('parent') or {}
             pid = p.get('id') if isinstance(p, dict) else None
             fp = o.get('originalFilePath')
@@ -542,13 +471,10 @@ class Pipeline:
         visited = set()
         while frontier:
             visited.update(frontier)
-            r3 = self._call('ak.wwise.core.object.get', {
-                'from': {'id': list(frontier)},
-                'options': {'return': ['id', 'name', 'type', 'Volume',
-                                       'MakeUpGain', 'parent']}
-            })
+            ancestors = self._get_objects(sorted(frontier), ['id', 'name', 'type',
+                'Volume', 'MakeUpGain', 'parent'])
             frontier = set()
-            for o in (r3 or {}).get('return') or []:
+            for o in ancestors:
                 obj_gain[o['id']] = ((o.get('Volume', 0) or 0)
                                      + (o.get('MakeUpGain', 0) or 0))
                 p = o.get('parent')
@@ -570,26 +496,31 @@ class Pipeline:
         for v in info.values():
             if v['bus_id']:
                 distinct[v['bus_id']] = v['bus_name']
+        # Read shared Bus ancestors once per collection, never across operations.
+        bus_objects, frontier, visited = {}, set(distinct), set()
+        bus_fields = ['id', 'name', 'type', 'Volume', 'BusVolume', 'MakeUpGain', 'parent']
+        while frontier:
+            visited.update(frontier)
+            objects = self._get_objects(sorted(frontier), bus_fields)
+            bus_objects.update((obj['id'], obj) for obj in objects)
+            frontier = {(obj.get('parent') or {}).get('id') for obj in objects
+                        if obj.get('type') in ('Bus', 'AuxBus')
+                        and isinstance(obj.get('parent'), dict)}
+            frontier.discard(None)
+            frontier.difference_update(visited)
         bus_gain_map = {}
         for bid, bname in distinct.items():
             gain, cur, seen = 0.0, bid, set()
             while cur and cur not in seen:
                 seen.add(cur)
-                rb = self._call('ak.wwise.core.object.get', {
-                    'from': {'id': [cur]},
-                    'options': {'return': ['id', 'name', 'type', 'Volume', 'BusVolume',
-                                           'MakeUpGain', 'parent']}
-                })
-                ret = (rb or {}).get('return') or []
-                if not ret:
+                obj = bus_objects.get(cur)
+                if obj is None:
                     break
-                b = ret[0]
-                gain += (b.get('Volume', 0) or 0) + (b.get('BusVolume', 0) or 0) + (b.get('MakeUpGain', 0) or 0)
-                if str(b.get('type', '')) in ('Bus', 'AuxBus'):
-                    p = b.get('parent')
-                    cur = p.get('id') if isinstance(p, dict) else None
-                else:
+                gain += ((obj.get('Volume', 0) or 0) + (obj.get('BusVolume', 0) or 0)
+                         + (obj.get('MakeUpGain', 0) or 0))
+                if obj.get('type') not in ('Bus', 'AuxBus'):
                     break
+                cur = (obj.get('parent') or {}).get('id') if isinstance(obj.get('parent'), dict) else None
             bus_gain_map[bid] = {'name': bname, 'gain': gain}
             self.log('  %s: 链增益 %+.1f dB' % (bname, gain))
 
@@ -693,6 +624,7 @@ class Pipeline:
             res['peak'] = _parse_true_peak(r.stderr)
 
             if res['max_m'] is None and pad_short and self.loudness_metric == 'momentary':
+                res['_raw_measurement'] = dict(res)
                 af = 'apad=whole_dur=%s,ebur128=peak=true:metadata=1,ametadata=print:key=lavfi.r128.M' % pad_to
                 cmd2 = [self.ffmpeg, '-nostdin', '-hide_banner', '-i', wav,
                         '-af', af, '-f', 'null', '-']
@@ -752,30 +684,68 @@ class Pipeline:
                         ', '.join(str(m[0]) for m in missing[:5]),
                         ' ...' if len(missing) > 5 else ''))
 
-        self.log('测量 %d 个文件的 %s（%d 线程），再叠加源增益与完整路由链计算 Output ...'
-                 % (len(jobs), LOUDNESS_METRICS[metric], self.workers))
+        groups = {}
+        for key, wav in jobs:
+            groups.setdefault(os.path.normcase(os.path.realpath(wav)), []).append((key, wav))
+        # Instance-injected analyzers used by CLI fixtures are intentionally not persisted.
+        use_cache = '_measure_one' not in self.__dict__
+        if use_cache and self._audio_cache is None:
+            self._audio_cache = audio_cache.MeasurementCache()
+        cache = self._audio_cache if use_cache else None
+        engine = audio_cache.engine_identity(self.ffmpeg)
+        self._measured_files = {}
+        self.measurement_stats = {'sources': len(jobs), 'unique_files': len(groups),
+                                  'cache_hits': 0, 'decoded_files': 0}
+        self.log('测量 %d 个源 / %d 个独立文件的 %s（%d 线程），再叠加源增益与完整路由链计算 Output ...'
+                 % (len(jobs), len(groups), LOUDNESS_METRICS[metric], self.workers))
         out, peaks, meta = {}, {}, {}
         done = 0
         failed = []
+        def accept(aliases, v):
+            nonlocal done
+            for key, wav in aliases:
+                out[key] = v.get('integrated' if metric == 'integrated' else 'max_m')
+                peaks[key] = v.get('peak')
+                meta[key] = {'padded': v.get('padded'), 'dur': v.get('dur'),
+                             'pad_bias': v.get('pad_bias'), 'max_m': v.get('max_m'),
+                             'integrated': v.get('integrated'), 'error': v.get('error')}
+                if out[key] is None:
+                    failed.append((key, wav))
+                done += 1
+            self.progress(done, len(jobs), '测量响度')
+
         if jobs:
-            with ThreadPoolExecutor(max_workers=self.workers) as ex:
-                futures = {ex.submit(self._measure_one, w, pad_short, pad_to):
-                           (key, w) for key, w in jobs}
+            with ThreadPoolExecutor(max_workers=max(1, self.workers)) as ex:
+                futures = {}
+                for path, aliases in groups.items():
+                    signature = audio_cache.fingerprint(path)
+                    raw_key = audio_cache.MeasurementCache.key(signature, engine)
+                    pad_key = audio_cache.MeasurementCache.key(signature, engine, {'pad_to': float(pad_to)})
+                    value = cache.get(raw_key) if cache else None
+                    needs_pad = pad_short and metric == 'momentary'
+                    if needs_pad and (value is None or value.get('max_m') is None):
+                        value = cache.get(pad_key) if cache else None
+                    self._measured_files[path] = signature
+                    if value is not None:
+                        self.measurement_stats['cache_hits'] += 1
+                        accept(aliases, value)
+                    else:
+                        future = ex.submit(self._measure_one, aliases[0][1], pad_short, pad_to)
+                        futures[future] = (path, aliases, signature, raw_key, pad_key)
+                        self.measurement_stats['decoded_files'] += 1
                 for fut in as_completed(futures):
-                    key, wav = futures[fut]
-                    v = fut.result()
-                    out[key] = v.get('integrated' if metric == 'integrated' else 'max_m')
-                    peaks[key] = v.get('peak')
-                    meta[key] = {'padded': v.get('padded'),
-                                 'dur': v.get('dur'),
-                                 'pad_bias': v.get('pad_bias'),
-                                 'max_m': v.get('max_m'),
-                                 'integrated': v.get('integrated'),
-                                 'error': v.get('error')}
-                    if out[key] is None:
-                        failed.append((key, wav))
-                    done += 1
-                    self.progress(done, len(jobs), '测量响度')
+                    path, aliases, signature, raw_key, pad_key = futures[fut]
+                    value = fut.result()
+                    if audio_cache.fingerprint(path) != signature:
+                        raise WaapiError('测量期间音频文件已更改，请重新测量：' + path)
+                    raw = value.pop('_raw_measurement', None)
+                    if cache:
+                        if raw is not None:
+                            cache.put(raw_key, raw)
+                        cache.put(pad_key if value.get('padded') else raw_key, value)
+                    accept(aliases, value)
+        self.log('测量缓存命中 %d / %d，实际解码 %d 个文件。' %
+                 (self.measurement_stats['cache_hits'], len(groups), self.measurement_stats['decoded_files']))
 
         if self.mode == 'object':
             object_out, object_peaks, object_meta = {}, {}, {}
@@ -1130,6 +1100,13 @@ class Pipeline:
 
     def apply(self):
         self._validate_processing_scope()
+        for path, signature in self._measured_files.items():
+            try:
+                current = audio_cache.fingerprint(path)
+            except OSError as exc:
+                raise WaapiError('预览后音频文件不可读，请重新测量：' + path) from exc
+            if current != signature:
+                raise WaapiError('预览后音频文件已更改，请重新测量：' + path)
         if not self.plan:
             raise WaapiError('没有可写入的计划')
 
@@ -1194,26 +1171,15 @@ class Pipeline:
         ids = [s['id'] for s in self.sounds]
         music_ids = [s['id'] for s in self.sounds if s.get('type') == 'MusicTrack']
         if music_ids:
-            ancestors = self._call('ak.wwise.core.object.get', {
-                'from': {'id': music_ids}, 'transform': [{'select': ['ancestors']}],
-                'options': {'return': ['id', 'type']}})
-            ids.extend(o['id'] for o in (ancestors or {}).get('return', [])
+            ancestors = self._get_objects(music_ids, ['id', 'type'], 'ancestors')
+            ids.extend(o['id'] for o in ancestors
                        if o.get('type') in MUSIC_TYPES)
             ids = list(dict.fromkeys(ids))
-        r = self._call('ak.wwise.core.object.get', {
-            'from': {'id': ids}, 'transform': [{'select': ['referencesTo']}],
-            'options': {'return': ['id', 'name', 'path', 'type']}})
-        actions = []
-        for ref in (r or {}).get('return', []):
-            if ref.get('type') != 'Action':
-                continue
-            q = self._call('ak.wwise.core.object.get', {
-                'from': {'id': [ref['id']]},
-                'options': {'return': ['id', 'name', 'path', 'target',
-                                       'ActionType', 'Probability']}})
-            for a in (q or {}).get('return', []):
-                if a.get('ActionType') == 1 and (a.get('target') or {}).get('id') in ids:
-                    actions.append(a)
+        refs = self._get_objects(ids, ['id', 'name', 'path', 'type'], 'referencesTo')
+        objects = self._get_objects([ref['id'] for ref in refs if ref.get('type') == 'Action'],
+            ['id', 'name', 'path', 'target', 'ActionType', 'Probability'])
+        targets = set(ids)
+        actions = [a for a in objects if a.get('ActionType') == 1 and (a.get('target') or {}).get('id') in targets]
         self.actions = list({a['id']: a for a in actions}.values())
         return self.actions
 
@@ -1239,21 +1205,19 @@ class Pipeline:
                      'MusicSegment', 'MusicTrack', 'MusicSwitchContainer',
                      'MusicPlaylistContainer'}
         entries, skipped = [], []
-        for obj in objects:
-            r = self._call('ak.wwise.core.object.get', {
-                'from': {'id': [obj['id']]},
-                'options': {'return': ['id', 'name', 'path', 'type']}})
-            rows = (r or {}).get('return') or []
-            if len(rows) != 1:
-                raise WaapiError('选区读取不完整，请重新读取')
-            o = rows[0]
+        selected_ids = list(dict.fromkeys(obj['id'] for obj in objects))
+        identities = self._get_objects(selected_ids, ['id', 'name', 'path', 'type'])
+        identity_by_id = {o['id']: o for o in identities}
+        if set(selected_ids) != set(identity_by_id):
+            raise WaapiError('选区读取不完整，请重新读取')
+        gains = self._get_objects([o['id'] for o in identities if o['type'] in supported], ['id'] + list(props))
+        gains_by_id = {o['id']: o for o in gains}
+        for oid in selected_ids:
+            o = identity_by_id[oid]
             if o['type'] not in supported:
                 skipped.append((o.get('name'), '对象类型不支持 Sound 级增益：' + o['type']))
                 continue
-            q = self._call('ak.wwise.core.object.get', {
-                'from': {'id': [o['id']]},
-                'options': {'return': ['id'] + list(props)}})
-            row = ((q or {}).get('return') or [{}])[0]
+            row = gains_by_id.get(o['id'], {})
             for prop in props:
                 value = row.get(prop)
                 if not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -1301,10 +1265,12 @@ class Pipeline:
         save(record, state)
         save(self.undo_file, state)
         write_error = None
+        write_objects = {}
+        for entry in entries:
+            obj = write_objects.setdefault(entry['id'], {'object': entry['id']})
+            obj['@' + entry['prop']] = entry['new']
         try:
-            self._call('ak.wwise.core.object.set', {'objects': [
-                {'object': oid, **{'@' + e['prop']: e['new'] for e in entries if e['id'] == oid}}
-                for oid in dict.fromkeys(e['id'] for e in entries)]})
+            self._call('ak.wwise.core.object.set', {'objects': list(write_objects.values())})
         except WaapiError as exc:
             write_error = str(exc)
             self.log('写入未明确返回，正在独立回读；请处理 Wwise 弹窗。')
