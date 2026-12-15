@@ -25,6 +25,8 @@ Output 沿用完整静态增益与路由链估算；实时多轨混音、裁切�
 
 ## 发布新版本
 
+构建先用固定版本的 FFmpeg / Zig 生成音频专用引擎，再打包 Windows 程序；构建与生成发布清单后均检查完整目录不超过 50 MB。Release 需要同时提供 `ffmpeg-8.0.1-sources.zip`，供获取精确音频引擎源码和构建脚本。
+
 修改 `source/` 中的程序源码，更新 `CHANGELOG.md`，推送新版本标签（例如 `v1.0.1`），或在 Actions 中手动运行 **Build Windows update** 并填写三段数字版本号。
 
 工作流会构建 Windows 程序并生成 Release 草稿。检查附件后发布为正式版，使用者即可检查到更新。每个版本同时提供 `Wwise-版本号-windows-x64.zip`、旧版兼容附件和 `update.json`，使用构建生成的同一套附件。首次安装下载无 X3 前缀的 ZIP；旧版客户端会自动选择兼容附件并完成程序改名。
